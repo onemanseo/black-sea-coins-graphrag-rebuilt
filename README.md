@@ -4,7 +4,9 @@ An independent implementation authored from scratch for this repository. It is n
 
 ## Current scope
 
-The app runs locally in an explicitly labeled offline demonstration mode. Its three records are synthetic UI fixtures; they are not historical coin data. Search and city/metal filters work without API keys or a database.
+The app runs locally with either a private Numista-shaped export at `data/coins.json` or an explicitly labeled three-record synthetic fallback. Search and issuer/composition filters work without API keys or a database. The user-provided 189-record export is kept locally and excluded from Git by `.gitignore`; it is not redistributed in this public repository.
+
+For local personal use, place your authorized export at `data/coins.json`. Records link back to Numista and retain image-credit text where supplied. Numista API/licensing terms must be reviewed before operating this data as a public service or persisting it in a hosted graph.
 
 ## Run
 
@@ -17,7 +19,7 @@ streamlit run app.py
 
 ## Not yet implemented
 
-This prototype is not a parity replacement for the separate GraphRAG application. The original catalogue export is not present in the source repository, and no Neo4j, Gemini, or hosting credentials were provided. Real catalogue coverage, grounded natural-language querying, ETL, and public deployment remain blocked until the data source/license and service configuration are supplied and verified.
+This prototype is not a parity replacement for the separate GraphRAG application. A 189-record catalogue file is available in this local checkout but is intentionally git-ignored; it was not present in the original repository. Neo4j, Gemini, and hosting credentials remain unavailable. Graph ETL, grounded natural-language querying, and public deployment are still unimplemented.
 
 ## Provenance
 

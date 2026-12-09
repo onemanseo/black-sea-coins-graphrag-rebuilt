@@ -17,7 +17,11 @@ from settings import load_settings
 
 # Streamlit can retain imported helper modules across a script rerun/deploy.
 # Reload only when an older module lacks the current timeout/progress APIs.
-if getattr(gemini_service_module, "CLIENT_HTTP_TIMEOUT_MS", None) != 60_000:
+if (
+    getattr(gemini_service_module, "CLIENT_HTTP_TIMEOUT_MS", None) != 60_000
+    or getattr(gemini_service_module, "CLIENT_CALL_TIMEOUT_SECONDS", None) != 60
+    or getattr(gemini_service_module, "CLIENT_CACHE_VERSION", None) != "deadline60s-single-attempt-v1"
+):
     gemini_service_module = importlib.reload(gemini_service_module)
 if "on_step" not in inspect.signature(graphrag_module.run_graph_search).parameters:
     graphrag_module = importlib.reload(graphrag_module)
@@ -75,7 +79,7 @@ def cached_driver(uri: str, username: str, password: str) -> Any:
 
 
 @st.cache_resource(show_spinner=False)
-def cached_gemini(api_key: str, client_version: int) -> Any:
+def cached_gemini(api_key: str, client_version: str) -> Any:
     return create_client(api_key)
 
 
@@ -98,7 +102,7 @@ client = None
 gemini_error: str | None = None
 if settings.gemini_ready:
     try:
-        client = cached_gemini(settings.gemini_api_key, gemini_service_module.CLIENT_HTTP_TIMEOUT_MS)
+        client = cached_gemini(settings.gemini_api_key, gemini_service_module.CLIENT_CACHE_VERSION)
     except Exception as exc:
         gemini_error = type(exc).__name__
 

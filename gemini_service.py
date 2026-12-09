@@ -69,6 +69,7 @@ def plan_question(client: Any, model: str, question: str) -> dict[str, Any]:
         input=f"{PLANNER_PROMPT}\n\nUser question:\n{question}",
         response_format={"type": "text", "mime_type": "application/json", "schema": PLAN_SCHEMA},
         store=False,
+        timeout=CLIENT_CALL_TIMEOUT_SECONDS,
     )
     try:
         raw = json.loads(_output_text(response))
@@ -93,11 +94,18 @@ def answer_from_evidence(client: Any, model: str, question: str, rows: list[dict
         f"Question:\n{question[:1000]}\n\nRetrieved Neo4j records (maximum 20; the UI also shows the full result cards):\n"
         + json.dumps(evidence, ensure_ascii=False, allow_nan=False)
     )
-    response = client.interactions.create(model=model, input=prompt, store=False)
+    response = client.interactions.create(
+        model=model,
+        input=prompt,
+        store=False,
+        timeout=CLIENT_CALL_TIMEOUT_SECONDS,
+    )
     return _output_text(response)
 
 
 CLIENT_HTTP_TIMEOUT_MS = 60_000
+CLIENT_CALL_TIMEOUT_SECONDS = 60
+CLIENT_CACHE_VERSION = "deadline60s-single-attempt-v1"
 
 
 def create_client(api_key: str) -> Any:
@@ -107,5 +115,8 @@ def create_client(api_key: str) -> Any:
     types = import_module("google.genai.types")
     return genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=CLIENT_HTTP_TIMEOUT_MS),
+        http_options=types.HttpOptions(
+            timeout=CLIENT_HTTP_TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
     )

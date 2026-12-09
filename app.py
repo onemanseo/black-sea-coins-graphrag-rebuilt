@@ -288,22 +288,44 @@ if should_search:
         st.warning("Graph search is unavailable until Neo4j and Gemini are connected.")
     else:
         result: dict[str, Any] | None = None
-        with st.status("Translating the question and querying Neo4j…", expanded=True) as status:
+        current_stage = {"label": "Starting the GraphRAG pipeline"}
+        with st.status("GraphRAG search in progress…", expanded=True) as status:
+            def report_step(message: str) -> None:
+                parts = message.split(" · ")
+                current_stage["label"] = " · ".join(parts[1:-1]) if len(parts) > 2 else message
+                status.write(message)
+
             try:
-                status.write("Gemini is creating a validated search plan.")
                 result = run_graph_search(
-                    question.strip(), client, driver, settings.gemini_model, settings.neo4j_database
+                    question.strip(),
+                    client,
+                    driver,
+                    settings.gemini_model,
+                    settings.neo4j_database,
+                    on_step=report_step,
                 )
-                status.write(f"Neo4j returned {len(result['results'])} matching record(s).")
-                status.update(label="Search complete", state="complete", expanded=False)
+                status.update(
+                    label=f"Search complete in {result['duration_seconds']:.1f}s",
+                    state="complete",
+                    expanded=False,
+                )
             except Exception as exc:
-                status.update(label="Could not answer", state="error", expanded=True)
+                status.write(f"Pipeline stopped during: {current_stage['label']}")
+                status.update(
+                    label=f"Could not answer — {current_stage['label']}",
+                    state="error",
+                    expanded=True,
+                )
                 st.error(f"Search failed ({type(exc).__name__}). Check Neo4j connectivity and Gemini configuration.")
 
         if result is not None:
             rows = result["results"]
-            with st.expander("Show generated Cypher query and raw data from Neo4j"):
+            with st.expander("Show search plan, generated Cypher and raw Neo4j data"):
+                st.markdown("**Validated structured search plan**")
+                st.json(result["plan"], expanded=False)
+                st.markdown("**Read-only, parameterized Cypher**")
                 st.code(result["query"], language="cypher")
+                st.json(result["parameters"], expanded=False)
                 st.caption(f"{len(rows)} rows · model: {settings.gemini_model}")
                 st.json(rows[:50], expanded=False)
 

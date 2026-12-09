@@ -45,7 +45,10 @@ class FakeDriver:
 class GraphRAGFlowTests(unittest.TestCase):
     def test_end_to_end_plan_query_retrieval_and_grounded_answer(self):
         client = SimpleNamespace(interactions=FakeInteractions())
-        result = run_graph_search("coins of Olbia", client, FakeDriver(), "test-model", "neo4j")
+        steps = []
+        result = run_graph_search(
+            "coins of Olbia", client, FakeDriver(), "test-model", "neo4j", on_step=steps.append
+        )
         self.assertEqual(len(result["results"]), 1)
         self.assertEqual(result["results"][0]["id"], 99)
         self.assertIn("N#99", result["answer"])
@@ -53,6 +56,18 @@ class GraphRAGFlowTests(unittest.TestCase):
         self.assertEqual(result["parameters"]["p0"], "Olbia")
         self.assertEqual(len(client.interactions.calls), 2)
         self.assertTrue(all(call["store"] is False for call in client.interactions.calls))
+        expected_steps = (
+            "1/3 · Asking Gemini to translate the question into a structured search plan",
+            "1/3 · Search plan validated (1 validated filter(s)); compiling read-only Cypher",
+            "2/3 · Running the parameterized, read-only query in Neo4j",
+            "2/3 · Neo4j returned 1 record(s)",
+            "3/3 · Asking Gemini to answer from the retrieved graph records",
+            "3/3 · Grounded answer ready",
+        )
+        self.assertEqual(len(steps), len(expected_steps))
+        for step, expected in zip(steps, expected_steps):
+            self.assertTrue(step.startswith(expected), step)
+        self.assertGreaterEqual(result["duration_seconds"], 0)
 
 
 if __name__ == "__main__":

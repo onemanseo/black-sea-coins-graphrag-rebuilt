@@ -40,6 +40,17 @@ class StreamlitSmokeTests(unittest.TestCase):
         self.assertEqual(len(app.exception), 0)
         self.assertEqual(gemini_service.CLIENT_HTTP_TIMEOUT_MS, 60_000)
 
+    def test_stale_settings_module_is_reloaded_for_provider_fields(self):
+        import settings
+
+        stale_settings_type = type("StaleSettings", (), {"__dataclass_fields__": {}})
+        with patch.object(settings, "Settings", stale_settings_type):
+            app = AppTest.from_file("app.py").run()
+
+        self.assertEqual(len(app.exception), 0)
+        self.assertIn("gemini_fallback_models", settings.Settings.__dataclass_fields__)
+        self.assertIn("openrouter_api_key", settings.Settings.__dataclass_fields__)
+
     def test_sidebar_graph_screenshot_asset_is_present(self):
         from pathlib import Path
 

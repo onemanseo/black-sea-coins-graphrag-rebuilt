@@ -12,8 +12,14 @@ import streamlit as st
 
 import gemini_service as gemini_service_module
 import graphrag as graphrag_module
+import settings as settings_module
 from graph_store import create_driver, get_graph_stats
-from settings import load_settings
+
+_required_setting_fields = {
+    "gemini_fallback_models", "openrouter_api_key", "openrouter_model", "llm_ready",
+}
+if not _required_setting_fields.issubset(getattr(settings_module.Settings, "__dataclass_fields__", {})):
+    settings_module = importlib.reload(settings_module)
 
 # Streamlit can retain imported helper modules across a script rerun/deploy.
 # Reload only when an older module lacks the current timeout/progress APIs.
@@ -73,7 +79,7 @@ try:
 except Exception:
     cloud_secrets = {}
 
-settings = load_settings(streamlit_secrets=cloud_secrets)
+settings = settings_module.load_settings(streamlit_secrets=cloud_secrets)
 
 
 def optional_url(name: str) -> str:

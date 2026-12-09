@@ -1,6 +1,9 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from graph_store import CONSTRAINTS, UPSERT_BATCH, import_coins, normalise_coin
+from graph_store import CONSTRAINTS, UPSERT_BATCH, get_graph_stats, import_coins, load_numista_json, normalise_coin
 
 
 class FakeResult:
@@ -54,7 +57,52 @@ class FakeDriver:
         return FakeSession(self)
 
 
+class FakeStatsSession:
+    def __init__(self, driver):
+        self.driver = driver
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def run(self, query):
+        label = query.split("MATCH (n:", 1)[1].split(")", 1)[0]
+        self.driver.labels.append(label)
+        return type("StatsResult", (), {"single": lambda self: {"total": 1}})()
+
+
+class FakeStatsDriver:
+    def __init__(self):
+        self.labels = []
+
+    def session(self, database):
+        self.database = database
+        return FakeStatsSession(self)
+
+
 class GraphNormalisationTests(unittest.TestCase):
+    def test_graph_stats_cover_all_seven_existing_node_labels(self):
+        driver = FakeStatsDriver()
+        stats = get_graph_stats(driver, "neo4j")
+        expected = {"Coin", "CatalogRef", "Tag", "Dynasty", "Mint", "Ruler", "Issuer"}
+        self.assertEqual(set(driver.labels), expected)
+        self.assertEqual(set(stats), expected)
+        self.assertTrue(all(value == 1 for value in stats.values()))
+
+    def test_load_numista_json_normalises_records_and_rejects_duplicate_ids(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "coins.json"
+            path.write_text(json.dumps([{"id": 7, "title": "Test coin"}]), encoding="utf-8")
+            loaded = load_numista_json(path)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["id"], 7)
+
+            path.write_text(json.dumps([{"id": 7}, {"id": 7}]), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate coin ids"):
+                load_numista_json(path)
+
     def test_numista_record_maps_to_safe_graph_payload(self):
         item = normalise_coin({
             "id": 99, "title": "Bronze coin", "url": "https://en.numista.com/99",

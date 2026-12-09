@@ -9,6 +9,6 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python -m py_compile app.py demo_data.py settings.py gemini_service.py search_plan.py graph_store.py graphrag.py ingest.py test_app.py test_gemini.py test_graph_store.py test_graphrag.py test_search.py test_settings.py test_streamlit_app.py
+      - run: python -m py_compile app.py settings.py gemini_service.py search_plan.py graph_store.py graphrag.py ingest.py test_gemini.py test_graph_store.py test_graphrag.py test_search.py test_settings.py test_streamlit_app.py
       - run: python -m unittest -v
       - run: python ingest.py --help

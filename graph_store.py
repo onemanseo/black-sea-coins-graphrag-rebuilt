@@ -247,12 +247,12 @@ def search_coins(driver: Any, database: str, query: str, params: dict[str, Any])
 
 
 def get_graph_stats(driver: Any, database: str) -> dict[str, int]:
-    labels = {"coins": "Coin", "issuers": "Issuer", "rulers": "Ruler", "motifs": "Tag"}
+    labels = ("Coin", "CatalogRef", "Tag", "Dynasty", "Mint", "Ruler", "Issuer")
     result: dict[str, int] = {}
     with driver.session(database=database or None) as session:
-        for key, label in labels.items():
+        for label in labels:
             record = session.run(f"MATCH (n:{label}) RETURN count(n) AS total").single()
-            result[key] = int(record["total"]) if record else 0
+            result[label] = int(record["total"]) if record else 0
     return result
 
 

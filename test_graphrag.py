@@ -49,6 +49,8 @@ class GraphRAGFlowTests(unittest.TestCase):
         self.assertEqual(len(result["results"]), 1)
         self.assertEqual(result["results"][0]["id"], 99)
         self.assertIn("N#99", result["answer"])
+        self.assertIn("MATCH (c:Coin)", result["query"])
+        self.assertEqual(result["parameters"]["p0"], "Olbia")
         self.assertEqual(len(client.interactions.calls), 2)
         self.assertTrue(all(call["store"] is False for call in client.interactions.calls))
 

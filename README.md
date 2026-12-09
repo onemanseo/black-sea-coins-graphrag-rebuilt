@@ -1,43 +1,46 @@
-# Black Sea Numismatics Explorer
+# Ancient Black Sea Coins — Knowledge Graph & GraphRAG
 
-Independent implementation with a fresh Git history; not a fork. The Streamlit sidebar source link points to this repository. Gemini emits a constrained JSON filter plan; the app validates it and builds fixed, read-only, parameterized Cypher. Queries use the existing Aura graph schema: `Coin`, `Issuer`, `Mint`, `Ruler`, `Dynasty`, `CatalogRef`, and `Tag`, including `LISTED_IN` and `HAS_MOTIF` relationships. Imported catalogue metadata is upserted; there is no wipe/reset command.
+Independent implementation with a fresh Git history. The Streamlit UI follows the original portfolio layout: author and project links, architecture diagram and Neo4j screenshot in the sidebar; natural-language graph search in the main panel. There is no local-catalogue or demo-search panel.
 
-## Data and rights boundary
+Search flow: Gemini converts the question to a constrained JSON filter plan; the app validates it and builds fixed, read-only, parameterized Cypher; Neo4j returns matching coin records; Gemini summarizes only the retrieved evidence. The model never emits executable Cypher. Queries use the existing Aura labels `Coin`, `Issuer`, `Mint`, `Ruler`, `Dynasty`, `CatalogRef`, and `Tag`, including `LISTED_IN` and `HAS_MOTIF` relationships.
 
-The 189-record Numista-shaped export supplied by the user is available only in the local working copy at `data/coins.json`. `.gitignore` excludes it, and it is not present in the public Git history. It contains third-party catalogue descriptions and credited images. Do not copy it to GitHub or expose a database populated from it to an unauthenticated public app unless the applicable rights explicitly permit that. The local/private workflow below is intended for private personal use. A public deployment needs an approved data license or a compliant non-persistent/API-based design.
+## Data and access
 
-When showing records, the app retains the Numista N#, links to the source entry, and displays image-credit fields supplied in the export. The search question is sent to Gemini for planning; the question and up to 20 retrieved records are sent again for a short grounded summary. Requests set `store=false`, which avoids stored interaction state but does not replace the data-use terms of the selected Gemini API tier. Check those terms before sending restricted catalogue data; do not enter secrets or sensitive personal data into the search box.
+The supplied Numista-shaped export is kept locally at `data/coins.json`, ignored by Git, and absent from the public repository. The Streamlit app does not search local files: it queries the already populated Aura graph. Do not commit the export or credentials.
 
-## Configure credentials
+The app returns graph records to visitors and sends the question to Gemini for planning; up to 20 retrieved records are also sent for a grounded summary. Requests set `store=false`, which does not replace the data-use terms of the selected Gemini API tier. The app has no user login. Keep it private unless you have permission to expose the graph and its catalogue data to the public.
 
-Never put real values in Git or Telegram.
+Coin results retain their Numista N#, source link, and available image credits. Images are displayed only from HTTPS `en.numista.com` URLs.
 
-### Local run
+## Configure Streamlit Secrets
 
-1. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.
-2. Edit the new, ignored file and fill:
-   - `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` from Aura.
-   - `NEO4J_DATABASE` if Aura's credentials file specifies a database; otherwise leave it unset to use the driver's default.
-   - `GEMINI_API_KEY` from Google AI Studio.
-   - Keep `GEMINI_MODEL = "gemini-3.8-flash"` unless you deliberately choose another supported model.
-3. Keep the attached export at `data/coins.json` on this private machine.
+In Streamlit Community Cloud, open the app's settings and add the TOML entries from `.streamlit/secrets.toml.example`:
 
-### Streamlit Community Cloud
+- Required: `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, `GEMINI_API_KEY`.
+- Optional: `NEO4J_DATABASE`, `GEMINI_MODEL`, `LINKEDIN_URL`, `VIDEO_URL`.
+- The GitHub button is intentionally fixed to this rebuilt repository.
 
-After creating the Streamlit app from this repository, open its settings and paste the required TOML entries into **Secrets**. Do not upload `.streamlit/secrets.toml`. The ignored `data/coins.json` is intentionally absent from Cloud: the app's local-catalogue panel then shows clearly labelled synthetic examples, while GraphRAG searches the separately configured Aura database. For this deployment, that database must already contain the existing `Coin`/`CatalogRef`/`Tag` graph; no catalogue JSON needs to be committed to GitHub.
+For local development, copy the example to `.streamlit/secrets.toml`; that real-values file is ignored by Git. Never paste credentials into chat or commit them.
 
-## Validate, import, and run locally
+The original app currently uses placeholder LinkedIn and Loom destinations (`your-profile` and `your-video-id`). Replace them with real URLs in Streamlit Secrets when available.
+
+## Run and import
 
 ```sh
 python -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
-python ingest.py data/coins.json --dry-run
-python ingest.py data/coins.json --confirm-private-personal-use
 streamlit run app.py
 ```
 
-The dry run parses and summarizes the file without contacting Neo4j. The second command writes/upserts records and graph relationships; it requires working Neo4j settings and the explicit private-personal-use flag. It never prints credential values. Re-running is idempotent for unchanged records.
+The existing Aura database is used directly; no re-import is needed to run the app. If you intentionally need to import the local export into a private personal graph, validate first and then use the explicit confirmation flag:
+
+```sh
+python ingest.py data/coins.json --dry-run
+python ingest.py data/coins.json --confirm-private-personal-use
+```
+
+Do not import or publicly expose Numista-derived data without confirming the applicable rights. The import is batched and idempotent for unchanged records; there is no wipe/reset command.
 
 ## Checks
 
@@ -46,15 +49,8 @@ python -m py_compile app.py settings.py gemini_service.py search_plan.py graph_s
 python -m unittest -v
 ```
 
-Tests exercise settings precedence, data normalization/credits, parameterized read-only query construction, prompt planning and evidence summarization using fake clients. A live Neo4j/Gemini check requires your own credentials and is not run in CI.
-
-## Known limits
-
-- GraphRAG requires a successful import and working Neo4j and Gemini credentials.
-- The user-provided catalogue remains local/ignored; CI and the public clone use synthetic fallback data.
-- Public hosting with a persistent Numista-derived graph is not enabled by default and requires rights review.
-- No production credentials were supplied to the agent; the app has not been tested against the user's live Aura instance or Gemini account.
+Tests cover the original-style Streamlit layout, graph labels and counts, settings, data normalization, parameterized read-only Cypher, planning, and evidence-grounded answers. CI uses fake clients; live requests use the credentials configured in Streamlit.
 
 ## Provenance
 
-Fresh project history and code; no fork, cherry-pick or copied source files. Commits are recorded under the authenticated GitHub account identity that publishes them.
+Fresh project history and code; no fork or cherry-pick. The sidebar source link points to this repository.

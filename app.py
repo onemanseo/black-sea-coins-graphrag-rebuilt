@@ -1,148 +1,318 @@
-"""Black Sea numismatics explorer with private local mode and Neo4j/Gemini search."""
+"""Black Sea coins GraphRAG interface, styled after the original portfolio app."""
 from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 import streamlit as st
 
-from demo_data import DEMO, load_catalog
 from gemini_service import create_client
 from graph_store import create_driver, get_graph_stats
 from graphrag import run_graph_search
 from settings import load_settings
 
+st.set_page_config(
+    page_title="Black Sea Coins · GraphRAG",
+    page_icon="🪙",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-def _render_coin(row: dict) -> None:
-    with st.container(border=True):
-        issuer = row.get("issuer") or row.get("city") or "Unknown issuer"
-        start, end = row.get("min_year"), row.get("max_year")
-        if start is None:
-            start, end = row.get("period", "Date unknown"), ""
-        elif end is not None and end != start:
-            start, end = f"{start} to {end}", ""
-        st.markdown(f"**{row.get('title') or 'Untitled coin'}** · {issuer} · {start}{end}")
-        details = [f"Numista N#{row.get('id')}"]
-        for label, key in (("Composition", "composition"), ("Weight", "weight"), ("Size", "size")):
-            if row.get(key) not in (None, ""):
-                details.append(f"{label}: {row[key]}")
-        for label, key in (("Motifs", "tags"), ("References", "references")):
-            value = row.get(key) or row.get("motif" if key == "tags" else "reference")
-            if value:
-                details.append(f"{label}: {', '.join(map(str, value)) if isinstance(value, list) else value}")
-        st.write(" | ".join(details))
-        images = [row.get("obverse_image"), row.get("reverse_image")]
-        images = [u for u in images if isinstance(u, str) and u.startswith("https://")]
-        if images:
-            cols = st.columns(len(images))
-            for col, image in zip(cols, images):
-                col.image(image, width="stretch")
-        descriptions = [x for x in (row.get("obverse_description"), row.get("reverse_description")) if x]
-        if descriptions:
-            st.caption(" · ".join(descriptions))
-        credits = row.get("image_credits") or [row.get("obverse_copyright"), row.get("reverse_copyright")]
-        credits = [str(x) for x in credits if x]
-        if credits:
-            st.caption("Image credit: " + ", ".join(sorted(set(credits))))
-        url = row.get("url")
-        if isinstance(url, str) and url.startswith("https://en.numista.com/"):
-            st.link_button("Open Numista record", url)
+# Keep the original desktop sidebar proportions; Streamlit retains its normal
+# collapsed sidebar behavior on smaller screens.
+st.markdown(
+    """
+    <style>
+    @media (min-width: 900px) {
+      section[data-testid="stSidebar"][aria-expanded="true"] {
+        width: 440px !important;
+        min-width: 440px !important;
+        max-width: 440px !important;
+      }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-
-st.set_page_config(page_title="Black Sea Numismatics Explorer", page_icon="🪙", layout="wide")
-st.title("🪙 Black Sea Numismatics Explorer")
 GITHUB_URL = "https://github.com/onemanseo/black-sea-coins-graphrag-rebuilt"
+DEFAULT_LINKS = {
+    # These are the same destinations currently configured by the original app.
+    # Replace the placeholders in Streamlit Secrets when real profile URLs are ready.
+    "LINKEDIN_URL": "https://www.linkedin.com/in/your-profile",
+    "VIDEO_URL": "https://www.loom.com/share/your-video-id",
+}
 
 try:
     cloud_secrets = dict(st.secrets)
 except Exception:
     cloud_secrets = {}
+
 settings = load_settings(streamlit_secrets=cloud_secrets)
 
-@st.cache_resource(show_spinner=False)
-def cached_driver(uri: str, username: str, password: str):
-    return create_driver(uri, username, password)
+
+def optional_url(name: str) -> str:
+    value = cloud_secrets.get(name) or os.environ.get(name) or DEFAULT_LINKS[name]
+    return str(value).strip()
+
 
 @st.cache_resource(show_spinner=False)
-def cached_gemini(api_key: str):
+def cached_driver(uri: str, username: str, password: str) -> Any:
+    return create_driver(uri, username, password)
+
+
+@st.cache_resource(show_spinner=False)
+def cached_gemini(api_key: str) -> Any:
     return create_client(api_key)
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_graph_stats(_driver: Any, database: str) -> dict[str, int]:
+    return get_graph_stats(_driver, database)
+
+
 driver = None
-graph_error = None
+graph_error: str | None = None
 if settings.graph_ready:
     try:
         driver = cached_driver(settings.neo4j_uri, settings.neo4j_username, settings.neo4j_password)
     except Exception as exc:
         graph_error = type(exc).__name__
 
-client = cached_gemini(settings.gemini_api_key) if settings.gemini_ready else None
-local_records = load_catalog()
-if not local_records:
-    local_records = DEMO
-    using_demo = True
-else:
-    using_demo = False
+client = None
+gemini_error: str | None = None
+if settings.gemini_ready:
+    try:
+        client = cached_gemini(settings.gemini_api_key)
+    except Exception as exc:
+        gemini_error = type(exc).__name__
+
+SCHEMA_DOT = """
+digraph G {
+  rankdir=LR; bgcolor="transparent";
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11,
+        color="#9a6b1f", fillcolor="#fbf6ec"];
+  edge [fontname="Helvetica", fontsize=9, color="#7a7a7a"];
+  Coin [fillcolor="#f1dfb8"];
+  Coin -> Issuer [label="ISSUED_BY"];
+  Coin -> Mint [label="MINTED_AT"];
+  Coin -> Ruler [label="STRUCK_UNDER"];
+  Ruler -> Dynasty [label="BELONGS_TO_DYNASTY"];
+  Coin -> CatalogRef [label="LISTED_IN"];
+  Coin -> Tag [label="HAS_MOTIF"];
+}
+"""
+
+TITLE = "Ancient Black Sea Coins — Knowledge Graph & GraphRAG"
+SUBTITLE = (
+    "Ask in plain language (English, Russian or any other). Gemini creates a validated search plan, "
+    "Neo4j returns facts, and the answer is grounded **only** in those facts — every coin links to Numista "
+    "for verification."
+)
+EXAMPLES = [
+    "Show gold and silver coins of Olbia weighing more than 2 grams",
+    "Find all coins of Tyra under Commodus depicting Herakles or Athena (RPC Online IV.1)",
+    "Which Severan dynasty coins carry the 'Deer or cervid' motif tag?",
+    "Find coins listed as Anokhin 222 and show their concordance in other catalogues",
+]
 
 with st.sidebar:
-    st.link_button("View source code on GitHub", GITHUB_URL)
-    st.divider()
-    st.header("Connections")
-    st.write("Neo4j:", "connected" if driver else ("configured, connection failed" if graph_error else "not configured"))
-    st.write("Gemini:", "configured" if client else "not configured")
-    if graph_error:
-        st.caption(f"Neo4j returned {graph_error}; credentials were not printed.")
+    st.markdown("### 👤 Author")
+    st.markdown(
+        "**Senior SEO & AI Search Architect**  \n"
+        "20 years in search, information architecture and structured data — "
+        "now building Knowledge Graphs and GraphRAG for AI search (GEO)."
+    )
+    st.link_button("💻 View Source Code on GitHub", GITHUB_URL, width="stretch")
+    st.link_button("🔗 LinkedIn", optional_url("LINKEDIN_URL"), width="stretch")
+    st.link_button("🎬 90-sec video walkthrough", optional_url("VIDEO_URL"), width="stretch")
+
+    st.markdown("### 🧭 Architecture")
+    st.markdown(
+        "1. Raw Numista JSON → entity normalisation  \n"
+        "2. **Neo4j AuraDB** knowledge graph (7 labels · 6 relations)  \n"
+        "3. **Gemini Flash** search planning → fixed, read-only Cypher  \n"
+        "4. Grounded answer — zero outside knowledge"
+    )
+    st.graphviz_chart(SCHEMA_DOT, width="stretch")
+
+    graph_image = Path(__file__).parent / "assets" / "severan_dynasty_query.png"
+    if graph_image.is_file():
+        st.image(
+            str(graph_image),
+            width="stretch",
+            caption="Neo4j: Severan dynasty → rulers → coins → motifs (hover → ⛶ to enlarge)",
+        )
+
     if driver:
         try:
-            stats = get_graph_stats(driver, settings.neo4j_database)
-            st.caption(f"Graph: {stats['coins']} coins · {stats['issuers']} issuers · {stats['rulers']} rulers")
+            stats = cached_graph_stats(driver, settings.neo4j_database)
         except Exception as exc:
-            st.caption(f"Connected, but graph stats failed ({type(exc).__name__}).")
-    st.divider()
-    st.header("Local catalogue")
-    if using_demo:
-        st.caption("No local export found; showing synthetic examples.")
+            stats = {}
+            st.caption(f"Graph statistics unavailable ({type(exc).__name__}).")
+        if stats:
+            st.markdown("### 📊 Graph")
+            columns = st.columns(2)
+            for index, (label, count) in enumerate(sorted(stats.items(), key=lambda item: -item[1])):
+                columns[index % 2].metric(label, count)
+
+st.title(f"🪙 {TITLE}")
+st.markdown(SUBTITLE)
+
+if graph_error:
+    st.warning(f"Neo4j connection failed ({graph_error}). Check the Aura instance and configured secrets.")
+elif not settings.graph_ready:
+    st.warning("Set NEO4J_URI, NEO4J_USERNAME and NEO4J_PASSWORD in Streamlit Secrets to enable graph search.")
+
+if gemini_error:
+    st.warning(f"Gemini client initialization failed ({gemini_error}). Check GEMINI_API_KEY.")
+elif not settings.gemini_ready:
+    st.warning("Set GEMINI_API_KEY in Streamlit Secrets to enable natural-language search.")
+
+if "question" not in st.session_state:
+    st.session_state.question = ""
+
+st.caption("Try an example")
+example_columns = st.columns(2)
+for index, example in enumerate(EXAMPLES):
+    if example_columns[index % 2].button(example, key=f"example-{index}", width="stretch"):
+        st.session_state.question = example
+        st.session_state.autorun = True
+        st.rerun()
+
+with st.form("graph-search"):
+    question = st.text_input(
+        "Your question",
+        key="question",
+        placeholder="e.g. Bronze coins of Tyra struck under Septimius Severus",
+    )
+    submitted = st.form_submit_button("Search the graph", type="primary")
+
+should_search = (submitted or st.session_state.pop("autorun", False)) and bool(question.strip())
+
+
+def _safe_coin_image(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    parsed = urlparse(value)
+    if parsed.scheme == "https" and parsed.hostname == "en.numista.com":
+        return value
+    return None
+
+
+def _year(value: Any) -> str:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return ""
+    return f"{abs(number)} BC" if number < 0 else f"{number} AD"
+
+
+def _period(row: dict[str, Any]) -> str:
+    start, end = _year(row.get("min_year")), _year(row.get("max_year"))
+    if start and end and start != end:
+        return f"{start} – {end}"
+    return start or end or "Date unknown"
+
+
+def _as_display_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value if item not in (None, "")]
+    return [str(value)] if str(value).strip() else []
+
+
+def render_coin(row: dict[str, Any]) -> None:
+    with st.container(border=True):
+        images = [
+            _safe_coin_image(row.get("obverse_image")),
+            _safe_coin_image(row.get("reverse_image")),
+        ]
+        images = [url for url in images if url]
+        if images:
+            image_columns = st.columns(len(images))
+            for column, url in zip(image_columns, images):
+                column.image(url, width="stretch")
+
+        title = row.get("title") or "Untitled coin"
+        st.markdown(f"**{title}**")
+        facts = [_period(row)]
+        if row.get("issuer"):
+            facts.append(str(row["issuer"]))
+        if row.get("composition"):
+            facts.append(str(row["composition"]))
+        if row.get("weight") not in (None, ""):
+            facts.append(f"{row['weight']} g")
+        if row.get("size") not in (None, ""):
+            facts.append(f"⌀ {row['size']} mm")
+        st.caption(" · ".join(facts))
+
+        for label, key in (
+            ("Motifs", "tags"),
+            ("References", "references"),
+            ("Mints", "mints"),
+            ("Rulers", "rulers"),
+            ("Dynasties", "dynasties"),
+        ):
+            values = _as_display_list(row.get(key))
+            if values:
+                st.caption(f"**{label}:** {', '.join(values)}")
+
+        descriptions = [
+            str(value)
+            for value in (row.get("obverse_description"), row.get("reverse_description"))
+            if value
+        ]
+        if descriptions:
+            st.caption(" · ".join(descriptions))
+        credits = [
+            str(value)
+            for value in (row.get("obverse_copyright"), row.get("reverse_copyright"))
+            if value
+        ]
+        if credits:
+            st.caption("Image credit: " + ", ".join(sorted(set(credits))))
+
+        url = row.get("url")
+        if isinstance(url, str) and url.startswith("https://en.numista.com/"):
+            st.link_button(f"↗ Open on Numista #{row.get('id')}", url, width="stretch")
+
+
+if should_search:
+    if not driver or not client:
+        st.warning("Graph search is unavailable until Neo4j and Gemini are connected.")
     else:
-        st.caption(f"Private local export loaded: {len(local_records)} records.")
-    issuer_options = sorted({r["city"] for r in local_records})
-    composition_options = sorted({r["metal"] for r in local_records})
-    issuer_filter = st.selectbox("Issuer", ["All"] + issuer_options)
-    composition_filter = st.selectbox("Composition", ["All"] + composition_options)
+        result: dict[str, Any] | None = None
+        with st.status("Translating the question and querying Neo4j…", expanded=True) as status:
+            try:
+                status.write("Gemini is creating a validated search plan.")
+                result = run_graph_search(
+                    question.strip(), client, driver, settings.gemini_model, settings.neo4j_database
+                )
+                status.write(f"Neo4j returned {len(result['results'])} matching record(s).")
+                status.update(label="Search complete", state="complete", expanded=False)
+            except Exception as exc:
+                status.update(label="Could not answer", state="error", expanded=True)
+                st.error(f"Search failed ({type(exc).__name__}). Check Neo4j connectivity and Gemini configuration.")
 
-st.subheader("GraphRAG search")
-if driver and client:
-    st.info("Your question and up to 20 retrieved records are sent to Gemini for a validated search plan and grounded summary. Check the data-use terms for your Gemini API tier before sending restricted catalogue content; store=False controls interaction persistence, not all service data-use terms.")
-    st.warning("If this Neo4j database contains Numista export data, keep the app private unless you have permission to expose the stored catalogue to third parties.")
-    with st.form("graphrag-search"):
-        question = st.text_input("Ask about the coins", placeholder="For example: show silver coins from Olbia before 300 BC")
-        submitted = st.form_submit_button("Search graph")
-    if submitted:
-        try:
-            result = run_graph_search(question, client, driver, settings.gemini_model, settings.neo4j_database)
+        if result is not None:
             rows = result["results"]
-            st.markdown(result["answer"])
-            st.caption("The model summary is based on retrieved records. Verify details in the linked source records below.")
-            st.subheader(f"{len(rows)} matching graph record(s)")
-            for row in rows:
-                _render_coin(row)
-        except Exception as exc:
-            st.error(f"Search failed ({type(exc).__name__}). Check the configured model/API and Neo4j connection; secret values were not shown.")
-elif settings.graph_ready and not driver:
-    st.warning("Neo4j settings are present but the database connection could not be verified. Check URI, user, password, database status, and network access.")
-elif driver and not client:
-    st.warning("Neo4j is connected. Add GEMINI_API_KEY to enable natural-language graph search.")
-else:
-    st.info("Add Neo4j and Gemini secrets to enable GraphRAG. The local catalogue search below works independently.")
+            with st.expander("Show generated Cypher query and raw data from Neo4j"):
+                st.code(result["query"], language="cypher")
+                st.caption(f"{len(rows)} rows · model: {settings.gemini_model}")
+                st.json(rows[:50], expanded=False)
 
-st.divider()
-st.subheader("Local catalogue search")
-local_query = st.text_input("Search local records", placeholder="Try a ruler, motif, catalogue reference, or description")
-needle = local_query.casefold().strip()
-local_results = [
-    row for row in local_records
-    if (issuer_filter == "All" or row["city"] == issuer_filter)
-    and (composition_filter == "All" or row["metal"] == composition_filter)
-    and (not needle or needle in " ".join(str(v) for v in row.values()).casefold())
-]
-st.caption(f"{len(local_results)} {'synthetic demonstration' if using_demo else 'local catalogue'} record(s)")
-for row in local_results[:50]:
-    _render_coin(row)
-if not using_demo:
-    st.caption("This local export is excluded from Git. Do not deploy a service that exposes stored catalogue data unless you have confirmed the applicable rights.")
+            if rows:
+                st.subheader("Answer")
+                st.markdown(result["answer"])
+                st.caption("The summary uses retrieved graph records only. Verify each coin through its linked Numista record.")
+                st.subheader(f"Coins found ({len(rows)})")
+                result_columns = st.columns(3)
+                for index, row in enumerate(rows[:50]):
+                    with result_columns[index % 3]:
+                        render_coin(row)
+            else:
+                st.info("The graph returned no records for this query.")

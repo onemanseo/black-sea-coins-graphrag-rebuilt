@@ -13,4 +13,10 @@ def run_graph_search(question: str, client: Any, driver: Any, model: str, databa
     query, parameters = build_query(plan)
     rows = search_coins(driver, database, query, parameters)
     answer = answer_from_evidence(client, model, question, rows)
-    return {"plan": plan, "results": rows, "answer": answer}
+    return {
+        "plan": plan,
+        "query": query,
+        "parameters": parameters,
+        "results": rows,
+        "answer": answer,
+    }

@@ -317,6 +317,17 @@ if should_search:
                     expanded=True,
                 )
                 st.error(f"Search failed ({type(exc).__name__}). Check Neo4j connectivity and Gemini configuration.")
+                detail = str(exc)
+                for sensitive_value in (
+                    settings.neo4j_password,
+                    settings.gemini_api_key,
+                    settings.neo4j_uri,
+                    question.strip(),
+                ):
+                    if sensitive_value:
+                        detail = detail.replace(sensitive_value, "[redacted]")
+                if detail:
+                    st.caption(f"Diagnostic: {type(exc).__name__}: {detail[:240]}")
 
         if result is not None:
             rows = result["results"]

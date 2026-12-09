@@ -21,7 +21,7 @@ class CatalogTests(unittest.TestCase):
             "issuer": {"name": "Olbia"}, "min_year": -300, "max_year": -250,
             "composition": {"text": "Bronze"}, "tags": ["Eagle"],
             "references": [{"catalogue": {"code": "TestCat"}, "number": "12"}],
-            "obverse": {"description": "Head", "thumbnail": "https://example.org/a.jpg", "picture_copyright": "Photographer"},
+            "obverse": {"description": "Head", "thumbnail": "https://en.numista.com/a.jpg", "picture_copyright": "Photographer"},
             "reverse": {"description": "Bird"},
         }]
         with tempfile.TemporaryDirectory() as tmp:
@@ -33,7 +33,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(rows[0]["period"], "300 BC – 250 BC")
         self.assertEqual(rows[0]["reference"], "TestCat 12")
         self.assertEqual(rows[0]["image_credits"], ["Photographer"])
-        self.assertEqual(rows[0]["obverse_image"], "https://example.org/a.jpg")
+        self.assertEqual(rows[0]["obverse_image"], "https://en.numista.com/a.jpg")
 
     def test_missing_file_returns_empty(self):
         self.assertEqual(load_catalog("/definitely/not/a/catalog.json"), [])

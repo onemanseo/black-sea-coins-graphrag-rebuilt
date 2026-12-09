@@ -68,8 +68,10 @@ def cached_gemini(api_key: str) -> Any:
     return create_client(api_key)
 
 
+STATS_CACHE_VERSION = "seven-node-labels"
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def cached_graph_stats(_driver: Any, database: str) -> dict[str, int]:
+def cached_graph_stats(_driver: Any, database: str, cache_version: str) -> dict[str, int]:
     return get_graph_stats(_driver, database)
 
 
@@ -148,7 +150,7 @@ with st.sidebar:
 
     if driver:
         try:
-            stats = cached_graph_stats(driver, settings.neo4j_database)
+            stats = cached_graph_stats(driver, settings.neo4j_database, STATS_CACHE_VERSION)
         except Exception as exc:
             stats = {}
             st.caption(f"Graph statistics unavailable ({type(exc).__name__}).")

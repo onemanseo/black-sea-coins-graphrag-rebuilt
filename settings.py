@@ -16,6 +16,9 @@ class Settings:
     neo4j_database: str = ""
     gemini_api_key: str = field(default="", repr=False)
     gemini_model: str = "gemini-3.8-flash"
+    gemini_fallback_models: tuple[str, ...] = ("gemini-3.5-flash-lite",)
+    openrouter_api_key: str = field(default="", repr=False)
+    openrouter_model: str = "openrouter/free"
 
     @property
     def missing_graph(self) -> list[str]:
@@ -38,6 +41,20 @@ class Settings:
     def gemini_ready(self) -> bool:
         return not self.missing_gemini
 
+    @property
+    def llm_ready(self) -> bool:
+        return self.gemini_ready or bool(self.openrouter_api_key.strip())
+
+
+def _model_list(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = [str(item) for item in value]
+    else:
+        items = []
+    return tuple(dict.fromkeys(item.strip() for item in items if item.strip()))
+
 
 def load_settings(
     *,
@@ -57,7 +74,8 @@ def load_settings(
     current_env = os.environ if env is None else env
     for key in (
         "NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD", "NEO4J_DATABASE",
-        "GEMINI_API_KEY", "GEMINI_MODEL",
+        "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_FALLBACK_MODELS",
+        "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
     ):
         if key in current_env:
             values[key] = current_env[key]
@@ -73,4 +91,9 @@ def load_settings(
         neo4j_database=read("NEO4J_DATABASE"),
         gemini_api_key=read("GEMINI_API_KEY"),
         gemini_model=read("GEMINI_MODEL", "gemini-3.8-flash"),
+        gemini_fallback_models=_model_list(
+            values.get("GEMINI_FALLBACK_MODELS", ("gemini-3.5-flash-lite",))
+        ),
+        openrouter_api_key=read("OPENROUTER_API_KEY"),
+        openrouter_model=read("OPENROUTER_MODEL", "openrouter/free"),
     )

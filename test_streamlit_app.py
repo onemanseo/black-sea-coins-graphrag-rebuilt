@@ -21,7 +21,7 @@ class StreamlitSmokeTests(unittest.TestCase):
     def test_stale_graph_module_is_reloaded_for_progress_callback(self):
         import graphrag
 
-        def stale_pipeline(question, client, driver, model, database):
+        def stale_pipeline(question, client, driver, model, database, on_step=None):
             return {}
 
         with patch.object(graphrag, "run_graph_search", stale_pipeline):
@@ -29,6 +29,7 @@ class StreamlitSmokeTests(unittest.TestCase):
 
         self.assertEqual(len(app.exception), 0)
         self.assertIn("on_step", inspect.signature(graphrag.run_graph_search).parameters)
+        self.assertIn("planner_providers", inspect.signature(graphrag.run_graph_search).parameters)
 
     def test_stale_gemini_module_is_reloaded_for_timeout(self):
         import gemini_service

@@ -17,13 +17,21 @@ from settings import load_settings
 
 # Streamlit can retain imported helper modules across a script rerun/deploy.
 # Reload only when an older module lacks the current timeout/progress APIs.
+gemini_module_reloaded = False
 if (
     getattr(gemini_service_module, "CLIENT_HTTP_TIMEOUT_MS", None) != 60_000
     or getattr(gemini_service_module, "CLIENT_CALL_TIMEOUT_SECONDS", None) != 60
-    or getattr(gemini_service_module, "CLIENT_CACHE_VERSION", None) != "deadline60s-single-attempt-v1"
+    or getattr(gemini_service_module, "CLIENT_CACHE_VERSION", None) != "quota-fallback-one-planner-call-v1"
+    or not hasattr(gemini_service_module, "PlannerProvider")
+    or not hasattr(gemini_service_module, "plan_question_with_fallback")
 ):
     gemini_service_module = importlib.reload(gemini_service_module)
-if "on_step" not in inspect.signature(graphrag_module.run_graph_search).parameters:
+    gemini_module_reloaded = True
+if (
+    gemini_module_reloaded
+    or "on_step" not in inspect.signature(graphrag_module.run_graph_search).parameters
+    or "planner_providers" not in inspect.signature(graphrag_module.run_graph_search).parameters
+):
     graphrag_module = importlib.reload(graphrag_module)
 create_client = gemini_service_module.create_client
 run_graph_search = graphrag_module.run_graph_search
@@ -106,6 +114,29 @@ if settings.gemini_ready:
     except Exception as exc:
         gemini_error = type(exc).__name__
 
+planner_providers = []
+if client is not None:
+    for model_name in dict.fromkeys((settings.gemini_model, *settings.gemini_fallback_models)):
+        planner_providers.append(
+            gemini_service_module.PlannerProvider(
+                "Gemini",
+                model_name,
+                lambda question_text, selected_model=model_name: gemini_service_module.plan_question(
+                    client, selected_model, question_text
+                ),
+            )
+        )
+if settings.openrouter_api_key:
+    planner_providers.append(
+        gemini_service_module.PlannerProvider(
+            "OpenRouter",
+            settings.openrouter_model,
+            lambda question_text: gemini_service_module.plan_question_openrouter(
+                settings.openrouter_api_key, settings.openrouter_model, question_text
+            ),
+        )
+    )
+
 SCHEMA_DOT = """
 digraph G {
   rankdir=LR; bgcolor="transparent";
@@ -124,9 +155,9 @@ digraph G {
 
 TITLE = "Ancient Black Sea Coins — Knowledge Graph & GraphRAG"
 SUBTITLE = (
-    "Ask in plain language (English, Russian or any other). Gemini creates a validated search plan, "
-    "Neo4j returns facts, and the answer is grounded **only** in those facts — every coin links to Numista "
-    "for verification."
+    "Ask in plain language (English, Russian or any other). A configured model creates a validated search plan, "
+    "Neo4j returns the matching records, and the app builds the result summary without a second model call. "
+    "Every coin links to Numista for verification."
 )
 EXAMPLES = [
     "Show gold and silver coins of Olbia weighing more than 2 grams",
@@ -150,8 +181,8 @@ with st.sidebar:
     st.markdown(
         "1. Raw Numista JSON → entity normalisation  \n"
         "2. **Neo4j AuraDB** knowledge graph (7 labels · 6 relations)  \n"
-        "3. **Gemini Flash** search planning → fixed, read-only Cypher  \n"
-        "4. Grounded answer — zero outside knowledge"
+        "3. Configured LLM chain → validated plan → fixed, read-only Cypher  \n"
+        "4. Neo4j facts and a local result summary — no second LLM request"
     )
     st.graphviz_chart(SCHEMA_DOT, width="stretch")
 
@@ -184,9 +215,9 @@ elif not settings.graph_ready:
     st.warning("Set NEO4J_URI, NEO4J_USERNAME and NEO4J_PASSWORD in Streamlit Secrets to enable graph search.")
 
 if gemini_error:
-    st.warning(f"Gemini client initialization failed ({gemini_error}). Check GEMINI_API_KEY.")
-elif not settings.gemini_ready:
-    st.warning("Set GEMINI_API_KEY in Streamlit Secrets to enable natural-language search.")
+    st.warning(f"Gemini client initialization failed ({gemini_error}); another configured provider may still be used.")
+if not settings.llm_ready:
+    st.warning("Set GEMINI_API_KEY or OPENROUTER_API_KEY in Streamlit Secrets to enable natural-language search.")
 
 if "question" not in st.session_state:
     st.session_state.question = ""
@@ -299,8 +330,8 @@ def render_coin(row: dict[str, Any]) -> None:
 
 
 if should_search:
-    if not driver or not client:
-        st.warning("Graph search is unavailable until Neo4j and Gemini are connected.")
+    if not driver or not planner_providers:
+        st.warning("Graph search is unavailable until Neo4j and at least one LLM provider are configured.")
     else:
         result: dict[str, Any] | None = None
         current_stage = {"label": "Starting the GraphRAG pipeline"}
@@ -318,6 +349,7 @@ if should_search:
                     settings.gemini_model,
                     settings.neo4j_database,
                     on_step=report_step,
+                    planner_providers=planner_providers,
                 )
                 result = run_result
                 status.update(
@@ -332,11 +364,14 @@ if should_search:
                     state="error",
                     expanded=True,
                 )
-                st.error(f"Search failed ({type(exc).__name__}). Check Neo4j connectivity and Gemini configuration.")
+                st.error(
+                    f"Search failed ({type(exc).__name__}). Check Neo4j and configured model providers."
+                )
                 detail = str(exc)
                 for sensitive_value in (
                     settings.neo4j_password,
                     settings.gemini_api_key,
+                    settings.openrouter_api_key,
                     settings.neo4j_uri,
                     question.strip(),
                 ):
@@ -353,11 +388,14 @@ if should_search:
                 st.markdown("**Read-only, parameterized Cypher**")
                 st.code(result["query"], language="cypher")
                 st.json(result["parameters"], expanded=False)
-                st.caption(f"{len(rows)} rows · model: {settings.gemini_model}")
+                st.caption(
+                    f"{len(rows)} rows · planner: {result['provider_used']} / {result['model_used']}"
+                    + (f" · fallback used: {result['fallback_count']}" if result["fallback_count"] else "")
+                )
                 st.json(rows[:50], expanded=False)
 
             if rows:
-                st.subheader("Answer")
+                st.subheader("Search summary")
                 st.markdown(result["answer"])
                 st.caption("The summary uses retrieved graph records only. Verify each coin through its linked Numista record.")
                 st.subheader(f"Coins found ({len(rows)})")

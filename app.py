@@ -10,15 +10,18 @@ from urllib.parse import urlparse
 
 import streamlit as st
 
-from gemini_service import create_client
+import gemini_service as gemini_service_module
 import graphrag as graphrag_module
 from graph_store import create_driver, get_graph_stats
 from settings import load_settings
 
 # Streamlit can retain imported helper modules across a script rerun/deploy.
-# Reload the pipeline only when the old function signature lacks progress support.
+# Reload only when an older module lacks the current timeout/progress APIs.
+if getattr(gemini_service_module, "CLIENT_HTTP_TIMEOUT_MS", None) != 60_000:
+    gemini_service_module = importlib.reload(gemini_service_module)
 if "on_step" not in inspect.signature(graphrag_module.run_graph_search).parameters:
     graphrag_module = importlib.reload(graphrag_module)
+create_client = gemini_service_module.create_client
 run_graph_search = graphrag_module.run_graph_search
 
 st.set_page_config(
@@ -72,7 +75,7 @@ def cached_driver(uri: str, username: str, password: str) -> Any:
 
 
 @st.cache_resource(show_spinner=False)
-def cached_gemini(api_key: str) -> Any:
+def cached_gemini(api_key: str, client_version: int) -> Any:
     return create_client(api_key)
 
 
@@ -95,7 +98,7 @@ client = None
 gemini_error: str | None = None
 if settings.gemini_ready:
     try:
-        client = cached_gemini(settings.gemini_api_key)
+        client = cached_gemini(settings.gemini_api_key, gemini_service_module.CLIENT_HTTP_TIMEOUT_MS)
     except Exception as exc:
         gemini_error = type(exc).__name__
 

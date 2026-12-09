@@ -2,7 +2,7 @@
 
 Independent implementation with a fresh Git history. The Streamlit UI follows the original portfolio layout: author and project links, architecture diagram and Neo4j screenshot in the sidebar; natural-language graph search in the main panel. There is no local-catalogue or demo-search panel.
 
-Search flow: Gemini converts the question to a constrained JSON filter plan; the app validates it and builds fixed, read-only, parameterized Cypher; Neo4j returns matching coin records; Gemini summarizes only the retrieved evidence. The model never emits executable Cypher. Queries use the existing Aura labels `Coin`, `Issuer`, `Mint`, `Ruler`, `Dynasty`, `CatalogRef`, and `Tag`, including `LISTED_IN` and `HAS_MOTIF` relationships.
+Search flow: Gemini converts the question to a constrained JSON filter plan; the app validates it and builds fixed, read-only, parameterized Cypher; Neo4j returns matching coin records; Gemini summarizes only the retrieved evidence. The status box streams each phase with elapsed time, and Gemini HTTP requests time out after 60 seconds. The model never emits executable Cypher. Queries use the existing Aura labels `Coin`, `Issuer`, `Mint`, `Ruler`, `Dynasty`, `CatalogRef`, and `Tag`, including `LISTED_IN` and `HAS_MOTIF` relationships.
 
 ## Data and access
 

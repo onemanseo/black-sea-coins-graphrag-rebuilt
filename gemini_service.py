@@ -97,6 +97,15 @@ def answer_from_evidence(client: Any, model: str, question: str, rows: list[dict
     return _output_text(response)
 
 
+CLIENT_HTTP_TIMEOUT_MS = 60_000
+
+
 def create_client(api_key: str) -> Any:
-    from google import genai
-    return genai.Client(api_key=api_key)
+    from importlib import import_module
+
+    genai = import_module("google.genai")
+    types = import_module("google.genai.types")
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=CLIENT_HTTP_TIMEOUT_MS),
+    )

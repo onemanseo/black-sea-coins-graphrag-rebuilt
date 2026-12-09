@@ -1,8 +1,14 @@
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from gemini_service import answer_from_evidence, plan_question
+from gemini_service import (
+    CLIENT_HTTP_TIMEOUT_MS,
+    answer_from_evidence,
+    create_client,
+    plan_question,
+)
 
 
 class FakeInteractions:
@@ -16,6 +22,13 @@ class FakeInteractions:
 
 
 class GeminiServiceTests(unittest.TestCase):
+    def test_client_configures_a_bounded_http_timeout(self):
+        with patch("google.genai.Client") as client_constructor:
+            create_client("unit-test-key")
+        options = client_constructor.call_args.kwargs["http_options"]
+        self.assertEqual(options.timeout, CLIENT_HTTP_TIMEOUT_MS)
+        self.assertEqual(CLIENT_HTTP_TIMEOUT_MS, 60_000)
+
     def test_planner_requests_structured_json_and_returns_validated_plan(self):
         payload = {"browse_all": False, "groups": [{"logic": "all", "filters": [
             {"field": "issuer", "operator": "contains", "value": "Olbia"},

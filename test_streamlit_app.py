@@ -30,6 +30,15 @@ class StreamlitSmokeTests(unittest.TestCase):
         self.assertEqual(len(app.exception), 0)
         self.assertIn("on_step", inspect.signature(graphrag.run_graph_search).parameters)
 
+    def test_stale_gemini_module_is_reloaded_for_timeout(self):
+        import gemini_service
+
+        with patch.object(gemini_service, "CLIENT_HTTP_TIMEOUT_MS", 1):
+            app = AppTest.from_file("app.py").run()
+
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(gemini_service.CLIENT_HTTP_TIMEOUT_MS, 60_000)
+
     def test_sidebar_graph_screenshot_asset_is_present(self):
         from pathlib import Path
 

@@ -1,4 +1,7 @@
+import inspect
 import unittest
+from unittest.mock import patch
+
 from streamlit.testing.v1 import AppTest
 
 
@@ -14,6 +17,18 @@ class StreamlitSmokeTests(unittest.TestCase):
         self.assertEqual([widget.label for widget in app.text_input], ["Your question"])
         self.assertEqual(len(app.selectbox), 0)
         self.assertIn("Search the graph", [widget.label for widget in app.button])
+
+    def test_stale_graph_module_is_reloaded_for_progress_callback(self):
+        import graphrag
+
+        def stale_pipeline(question, client, driver, model, database):
+            return {}
+
+        with patch.object(graphrag, "run_graph_search", stale_pipeline):
+            app = AppTest.from_file("app.py").run()
+
+        self.assertEqual(len(app.exception), 0)
+        self.assertIn("on_step", inspect.signature(graphrag.run_graph_search).parameters)
 
     def test_sidebar_graph_screenshot_asset_is_present(self):
         from pathlib import Path

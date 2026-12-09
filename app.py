@@ -1,6 +1,8 @@
 """Black Sea coins GraphRAG interface, styled after the original portfolio app."""
 from __future__ import annotations
 
+import importlib
+import inspect
 import os
 from pathlib import Path
 from typing import Any
@@ -9,9 +11,15 @@ from urllib.parse import urlparse
 import streamlit as st
 
 from gemini_service import create_client
+import graphrag as graphrag_module
 from graph_store import create_driver, get_graph_stats
-from graphrag import run_graph_search
 from settings import load_settings
+
+# Streamlit can retain imported helper modules across a script rerun/deploy.
+# Reload the pipeline only when the old function signature lacks progress support.
+if "on_step" not in inspect.signature(graphrag_module.run_graph_search).parameters:
+    graphrag_module = importlib.reload(graphrag_module)
+run_graph_search = graphrag_module.run_graph_search
 
 st.set_page_config(
     page_title="Black Sea Coins · GraphRAG",
@@ -296,7 +304,7 @@ if should_search:
                 status.write(message)
 
             try:
-                result = run_graph_search(
+                run_result = run_graph_search(
                     question.strip(),
                     client,
                     driver,
@@ -304,8 +312,9 @@ if should_search:
                     settings.neo4j_database,
                     on_step=report_step,
                 )
+                result = run_result
                 status.update(
-                    label=f"Search complete in {result['duration_seconds']:.1f}s",
+                    label=f"Search complete in {run_result['duration_seconds']:.1f}s",
                     state="complete",
                     expanded=False,
                 )

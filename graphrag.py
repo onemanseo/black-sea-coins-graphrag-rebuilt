@@ -58,7 +58,8 @@ Relationships
 CYPHER_RULES = f"""
 Rules:
 1. Output ONE read-only Cypher query and nothing else (no prose, no markdown).
-   Never use CREATE, MERGE, SET, DELETE, REMOVE, DROP, LOAD CSV or CALL procedures.
+   Never use CREATE, INSERT, MERGE, SET, DELETE, REMOVE, DROP, LOAD CSV or CALL procedures.
+   Do not include comments or multiple statements. Use literal Unicode text, not Unicode escape sequences.
 2. All stored text is ENGLISH. The question may be in any language: translate its terms to English
    and use the exact vocabulary values listed below when they apply.
 3. Years BC are NEGATIVE integers (300 BC = -300). A coin dates to year Y when
@@ -128,7 +129,7 @@ knowledge, do not guess catalogue numbers, weights or dates.
 # Safety / parsing helpers (pure functions, unit-tested)
 # --------------------------------------------------------------------------- #
 _WRITE_CLAUSES = re.compile(
-    r"\b(CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|LOAD\s+CSV|CALL|FOREACH|GRANT|DENY|REVOKE)\b",
+    r"\b(CREATE|INSERT|MERGE|SET|DELETE|DETACH|REMOVE|DROP|LOAD\s+CSV|CALL|FOREACH|GRANT|DENY|REVOKE)\b",
     re.IGNORECASE,
 )
 _STRINGS = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
@@ -147,9 +148,49 @@ def extract_cypher(text: str) -> str:
 
 
 def is_read_only(cypher: str) -> bool:
-    """Reject anything that could write (string literals are ignored)."""
-    without_strings = _STRINGS.sub("''", cypher)
-    return not _WRITE_CLAUSES.search(without_strings)
+    """Check a conservative Cypher subset, not database authorization.
+
+    Scan literals and quoted identifiers independently so quotes inside a name
+    cannot hide executable clauses. Reject ambiguous/unsupported syntax rather
+    than interpreting comments or Unicode-escaped source characters.
+    Database-enforced read-only privileges remain mandatory.
+    """
+    if re.search(r"\\[uU]", cypher):
+        return False
+    executable = []
+    pos = 0
+    while pos < len(cypher):
+        char = cypher[pos]
+        if char in "'\"":
+            literal = _STRINGS.match(cypher, pos)
+            if literal is None:
+                return False
+            executable.append(" ")
+            pos = literal.end()
+        elif char == "`":
+            pos += 1
+            while pos < len(cypher):
+                if cypher[pos] == "\\":
+                    return False
+                if cypher[pos] == "`":
+                    if cypher[pos:pos + 2] == "``":
+                        pos += 2
+                        continue
+                    pos += 1
+                    break
+                pos += 1
+            else:
+                return False
+            executable.append(" identifier ")
+        elif char == ";" or cypher.startswith(("//", "/*", "*/"), pos):
+            return False
+        else:
+            executable.append(char)
+            pos += 1
+    statement = "".join(executable)
+    if not re.match(r"\s*(?:MATCH|OPTIONAL\s+MATCH|WITH|UNWIND|RETURN)\b", statement, re.IGNORECASE):
+        return False
+    return not _WRITE_CLAUSES.search(statement)
 
 
 def ensure_limit(cypher: str, limit: int = MAX_ROWS) -> str:

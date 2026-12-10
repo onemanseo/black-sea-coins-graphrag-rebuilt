@@ -1,71 +1,429 @@
-"""One read-only GraphRAG flow: plan → Cypher → graph → local result summary."""
+"""GraphRAG core: question -> Cypher (Gemini) -> Neo4j -> grounded answer (Gemini).
+
+Kept free of Streamlit so it can be unit-tested and reused (CLI, API, MCP).
+"""
+
 from __future__ import annotations
 
+import json
+import re
 import time
-from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
-from gemini_service import (
-    PlannerProvider,
-    answer_from_evidence,
-    plan_question,
-    plan_question_with_fallback,
+# Default model; override with the GEMINI_MODEL secret. Google retires model names
+# for new API keys over time, so GraphRAG also falls back to the newest available
+# "flash" model when the configured one returns 404 NOT_FOUND.
+MODEL = "gemini-3.5-flash-lite"
+MAX_ROWS = 50          # hard cap applied to every generated query
+MAX_CONTEXT_CHARS = 30_000
+
+# --------------------------------------------------------------------------- #
+# Schema description given to the LLM
+# --------------------------------------------------------------------------- #
+GRAPH_SCHEMA = """
+Node labels and properties
+  (:Coin {id:int, title, url, min_year:int, max_year:int, weight:float (grams),
+          size:float (mm), composition ('Bronze'|'Silver'|'Gold'|'Copper'|...),
+          technique, obverse_desc, reverse_desc, obverse_lettering,
+          reverse_lettering, obverse_img, reverse_img})
+  (:Issuer {code, name})      codes: 'olbia', 'olbia_rom_prov', 'chersonesus_rom_prov', 'tyra_rom_prov'
+  (:Mint {id, name})
+  (:Ruler {id, name, wikidata_id, nomisma_id})
+  (:Dynasty {id, name})
+  (:CatalogRef {uid, catalogue, number})   uid = catalogue + ' ' + number, e.g. 'Anokhin 222'
+  (:Tag {name})               iconographic motif
+
+Relationships
+  (:Coin)-[:ISSUED_BY]->(:Issuer)
+  (:Coin)-[:MINTED_AT]->(:Mint)
+  (:Coin)-[:STRUCK_UNDER]->(:Ruler)
+  (:Ruler)-[:BELONGS_TO_DYNASTY]->(:Dynasty)
+  (:Coin)-[:LISTED_IN]->(:CatalogRef)
+  (:Coin)-[:HAS_MOTIF]->(:Tag)
+""".strip()
+
+CYPHER_RULES = f"""
+Rules:
+1. Output ONE read-only Cypher query and nothing else (no prose, no markdown).
+   Never use CREATE, MERGE, SET, DELETE, REMOVE, DROP, LOAD CSV or CALL procedures.
+2. All stored text is ENGLISH. The question may be in any language: translate its terms to English
+   and use the exact vocabulary values listed below when they apply.
+3. Years BC are NEGATIVE integers (300 BC = -300). A coin dates to year Y when
+   c.min_year <= Y <= c.max_year.
+4. For free-text matching of descriptions use case-insensitive CONTAINS on
+   toLower(c.obverse_desc) / toLower(c.reverse_desc) and include spelling
+   variants (Herakles/Heracles/Hercules; Athena/Pallas; Apollo; Demeter...).
+5. Compare composition case-insensitively: toLower(c.composition) IN [...].
+6. Whenever coins are returned, return them as the map projection
+   `c {{.id, .title, .url, .min_year, .max_year, .weight, .size, .composition,
+   .obverse_desc, .reverse_desc, .obverse_img, .reverse_img}} AS coin`
+   plus useful context columns, e.g. collect(DISTINCT r.name) AS rulers,
+   collect(DISTINCT cr.uid) AS catalogue_refs, iss.name AS issuer.
+   Use OPTIONAL MATCH for context that may be missing.
+7. Always end with LIMIT {MAX_ROWS} or less. For counts/aggregations return the
+   aggregate columns instead of coins.
+""".strip()
+
+FEW_SHOTS = [
+    (
+        "Show gold and silver coins of Olbia weighing more than 2 grams",
+        """MATCH (c:Coin)-[:ISSUED_BY]->(iss:Issuer)
+WHERE iss.code STARTS WITH 'olbia'
+  AND toLower(c.composition) IN ['gold', 'silver'] AND c.weight > 2
+OPTIONAL MATCH (c)-[:LISTED_IN]->(cr:CatalogRef)
+RETURN c {.id, .title, .url, .min_year, .max_year, .weight, .size, .composition,
+          .obverse_desc, .reverse_desc, .obverse_img, .reverse_img} AS coin,
+       iss.name AS issuer, collect(DISTINCT cr.uid) AS catalogue_refs
+ORDER BY c.weight DESC LIMIT 50""",
+    ),
+    (
+        "Which coins of the Severans carry a deer motif?",
+        """MATCH (c:Coin)-[:STRUCK_UNDER]->(r:Ruler)-[:BELONGS_TO_DYNASTY]->(d:Dynasty {name: 'Severan dynasty'})
+MATCH (c)-[:HAS_MOTIF]->(:Tag {name: 'Deer or cervid'})
+OPTIONAL MATCH (c)-[:LISTED_IN]->(cr:CatalogRef)
+RETURN c {.id, .title, .url, .min_year, .max_year, .weight, .size, .composition,
+          .obverse_desc, .reverse_desc, .obverse_img, .reverse_img} AS coin,
+       collect(DISTINCT r.name) AS rulers, collect(DISTINCT cr.uid) AS catalogue_refs
+LIMIT 50""",
+    ),
+    (
+        "Find coins listed as Anokhin no. 222 and show their concordance in other catalogues",
+        """MATCH (c:Coin)-[:LISTED_IN]->(a:CatalogRef)
+WHERE a.catalogue STARTS WITH 'Anokhin' AND a.number = '222'
+OPTIONAL MATCH (c)-[:LISTED_IN]->(other:CatalogRef) WHERE other <> a
+RETURN c {.id, .title, .url, .min_year, .max_year, .weight, .size, .composition,
+          .obverse_desc, .reverse_desc, .obverse_img, .reverse_img} AS coin,
+       a.uid AS matched_ref, collect(DISTINCT other.uid) AS concordance
+LIMIT 50""",
+    ),
+]
+
+ANSWER_RULES = """
+You are a numismatic research assistant. Answer the user's question using ONLY
+the JSON records retrieved from the knowledge graph below. Do not use outside
+knowledge, do not guess catalogue numbers, weights or dates.
+- Reply in the same language as the question.
+- Cite coins by title and Numista id, and list catalogue references exactly as given.
+- Years: negative numbers are BC (e.g. -350 -> 350 BC).
+- If the records are empty or do not answer the question, say so plainly and
+  suggest how to rephrase. Never invent coins.
+- Be concise: a short summary, then a bullet per coin (max ~10 bullets; mention
+  how many more exist if truncated).
+""".strip()
+
+# --------------------------------------------------------------------------- #
+# Safety / parsing helpers (pure functions, unit-tested)
+# --------------------------------------------------------------------------- #
+_WRITE_CLAUSES = re.compile(
+    r"\b(CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|LOAD\s+CSV|CALL|FOREACH|GRANT|DENY|REVOKE)\b",
+    re.IGNORECASE,
 )
-from graph_store import search_coins
-from search_plan import build_query
+_STRINGS = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
 
 
-def run_graph_search(
-    question: str,
-    client: Any,
-    driver: Any,
-    model: str,
-    database: str,
-    on_step: Callable[[str], None] | None = None,
-    *,
-    planner_providers: list[PlannerProvider] | None = None,
-) -> dict[str, Any]:
-    """Plan through configured fallbacks, query Neo4j, and summarize locally."""
-    started = time.monotonic()
+def extract_cypher(text: str) -> str:
+    """Strip markdown fences / leading prose from an LLM reply."""
+    text = (text or "").strip()
+    fence = re.search(r"```(?:cypher)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+    m = re.search(r"\b(MATCH|OPTIONAL\s+MATCH|WITH|UNWIND|RETURN)\b", text, re.IGNORECASE)
+    if m:
+        text = text[m.start():]
+    return text.rstrip(";").strip()
 
-    def report(message: str) -> None:
-        if on_step is not None:
-            on_step(f"{message} · {time.monotonic() - started:.1f}s")
 
-    providers = planner_providers or [
-        PlannerProvider("Gemini", model, lambda q: plan_question(client, model, q))
-    ]
-    report("1/3 · Translating the question into a structured search plan")
-    plan, (provider_used, model_used) = plan_question_with_fallback(
-        question,
-        providers,
-        on_attempt=lambda message: report(f"1/3 · {message}"),
+def is_read_only(cypher: str) -> bool:
+    """Reject anything that could write (string literals are ignored)."""
+    without_strings = _STRINGS.sub("''", cypher)
+    return not _WRITE_CLAUSES.search(without_strings)
+
+
+def ensure_limit(cypher: str, limit: int = MAX_ROWS) -> str:
+    """Append or clamp the final LIMIT so a query can never dump the graph."""
+    m = re.search(r"\bLIMIT\s+(\d+)\s*$", cypher, re.IGNORECASE)
+    if m:
+        if int(m.group(1)) > limit:
+            cypher = cypher[: m.start()] + f"LIMIT {limit}"
+        return cypher
+    return f"{cypher}\nLIMIT {limit}"
+
+
+def image_url(value: Any) -> str | None:
+    """Only absolute URLs can be shown in the cloud; local paths are dropped."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if value.startswith("//"):
+        return "https:" + value
+    if value.startswith(("http://", "https://")):
+        return value
+    return None
+
+
+def format_year(year: Any) -> str:
+    if year is None:
+        return "?"
+    year = int(year)
+    return f"{-year} BC" if year < 0 else f"AD {year}"
+
+
+def format_period(min_year: Any, max_year: Any) -> str:
+    if min_year is None and max_year is None:
+        return "date unknown"
+    if min_year == max_year or max_year is None:
+        return format_year(min_year)
+    return f"{format_year(min_year)} – {format_year(max_year)}"
+
+
+def _is_coin(value: Any) -> bool:
+    return isinstance(value, dict) and "id" in value and "title" in value
+
+
+def collect_coins(rows: list[dict]) -> list[dict]:
+    """Find coin maps in arbitrary result rows and attach sibling context columns."""
+    coins: dict[Any, dict] = {}
+    for row in rows:
+        for key, value in row.items():
+            if not _is_coin(value):
+                continue
+            card = coins.setdefault(value["id"], {**value, "context": {}})
+            for k, v in row.items():
+                if k != key and not _is_coin(v) and v not in (None, [], ""):
+                    card["context"][k] = v
+    return list(coins.values())
+
+
+_SKIP_MODEL_WORDS = ("image", "tts", "audio", "live", "embedding", "vision", "thinking", "exp")
+
+
+def classify_error(message: str) -> str:
+    """Map an exception message to who failed, so the UI can say the right thing.
+
+    Returns one of: gemini_busy, gemini_quota, gemini_model, gemini_key, neo4j, other.
+    """
+    m = message or ""
+    low = m.lower()
+    if "503" in m or "UNAVAILABLE" in m or "overloaded" in low or "high demand" in low:
+        return "gemini_busy"
+    if "429" in m or "RESOURCE_EXHAUSTED" in m or "quota" in low:
+        return "gemini_quota"
+    if "NOT_FOUND" in m and "model" in low:
+        return "gemini_model"
+    if "API_KEY_INVALID" in m or "PERMISSION_DENIED" in m or "api key" in low:
+        return "gemini_key"
+    if "timed out" in low or "timeout" in low or "deadline" in low:
+        return "timeout"
+    # Connectivity/auth only. Cypher errors (Neo.ClientError.Statement.*) stay "other",
+    # so the pipeline can feed them back to the LLM for self-correction.
+    if any(k in m for k in ("ServiceUnavailable", "Neo.ClientError.Security", "AuthError",
+                            "SessionExpired", "DatabaseNotFound")) \
+            or "routing information" in low or "failed to establish connection" in low:
+        return "neo4j"
+    return "other"
+
+
+def pick_fallback_model(names: list[str], exclude: tuple[str, ...] = ()) -> str | None:
+    """Choose the newest general-purpose Gemini Flash model from a model list.
+
+    Prefers stable over preview, and full Flash over Flash-Lite.
+    """
+    def version(name: str) -> tuple:
+        m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+        return (float(m.group(1)) if m else 0.0,)
+
+    candidates = []
+    for raw in names:
+        name = raw.split("/")[-1]
+        if name in exclude or not name.startswith("gemini-") or "flash" not in name:
+            continue
+        if any(w in name for w in _SKIP_MODEL_WORDS):
+            continue
+        stable = "preview" not in name
+        full = "lite" not in name
+        candidates.append(((stable, version(name), full), name))
+    return max(candidates)[1] if candidates else None
+
+
+def build_cypher_prompt(question: str, vocabulary: dict[str, list[str]] | None = None) -> str:
+    vocab = ""
+    if vocabulary:
+        vocab = "\n".join(f"  {k}: {json.dumps(v, ensure_ascii=False)}" for k, v in vocabulary.items())
+        vocab = f"\nKnown vocabulary values in the database:\n{vocab}\n"
+    shots = "\n\n".join(f"Question: {q}\nCypher:\n{c}" for q, c in FEW_SHOTS)
+    return (
+        "You translate questions about an ancient-coin knowledge graph into Neo4j Cypher.\n\n"
+        f"Graph schema:\n{GRAPH_SCHEMA}\n{vocab}\n{CYPHER_RULES}\n\n"
+        f"Examples:\n\n{shots}\n\nQuestion: {question}\nCypher:\n"
     )
-    selected_index = next(
-        index for index, item in enumerate(providers)
-        if item.name == provider_used and item.model == model_used
-    )
-    filter_count = sum(len(group["filters"]) for group in plan["groups"])
-    plan_label = "browse-all request" if plan["browse_all"] else f"{filter_count} validated filter(s)"
-    report(f"1/3 · Search plan validated by {provider_used}/{model_used} ({plan_label}); compiling read-only Cypher")
 
-    query, parameters = build_query(plan)
-    report("2/3 · Running the parameterized, read-only query in Neo4j")
-    rows = search_coins(driver, database, query, parameters)
-    report(f"2/3 · Neo4j returned {len(rows)} record(s)")
 
-    report("3/3 · Preparing the result summary without another model call")
-    answer = answer_from_evidence(None, "", question, rows)
-    report("3/3 · Result summary ready")
+# --------------------------------------------------------------------------- #
+# Pipeline
+# --------------------------------------------------------------------------- #
+VOCAB_QUERIES = {
+    "Issuer.code / name": "MATCH (n:Issuer) RETURN n.code + ' = ' + n.name AS v ORDER BY v",
+    "Ruler.name": "MATCH (n:Ruler) RETURN n.name AS v ORDER BY v",
+    "Dynasty.name": "MATCH (n:Dynasty) RETURN n.name AS v ORDER BY v",
+    "Mint.name": "MATCH (n:Mint) RETURN n.name AS v ORDER BY v",
+    "CatalogRef.catalogue": "MATCH (n:CatalogRef) RETURN DISTINCT n.catalogue AS v ORDER BY v",
+    "Tag.name": "MATCH (n:Tag) RETURN n.name AS v ORDER BY v",
+    "Coin.composition": "MATCH (n:Coin) RETURN DISTINCT n.composition AS v ORDER BY v",
+}
 
-    return {
-        "plan": plan,
-        "query": query,
-        "parameters": parameters,
-        "results": rows,
-        "answer": answer,
-        "provider_used": provider_used,
-        "model_used": model_used,
-        "fallback_count": selected_index,
-        "duration_seconds": round(time.monotonic() - started, 1),
-    }
+
+@dataclass
+class GraphRAGResult:
+    question: str
+    cypher: str = ""
+    rows: list[dict] = field(default_factory=list)
+    coins: list[dict] = field(default_factory=list)
+    answer: str = ""
+    error: str | None = None
+    attempts: int = 0
+    answer_error: str | None = None   # data retrieved, but the summary step failed
+    model: str = ""
+
+
+class GraphRAG:
+    def __init__(self, driver, genai_client, model: str = MODEL, database: str | None = None):
+        self.driver = driver
+        self.database = database or None  # Aura: database name = instance id
+        self.client = genai_client
+        self.model = model
+        self._vocab: dict[str, list[str]] | None = None
+
+    # -- Neo4j ------------------------------------------------------------- #
+    def read(self, cypher: str, **params) -> list[dict]:
+        from neo4j import RoutingControl
+
+        records, _, _ = self.driver.execute_query(
+            cypher, parameters_=params, routing_=RoutingControl.READ, database_=self.database
+        )
+        return [r.data() for r in records]
+
+    def vocabulary(self) -> dict[str, list[str]]:
+        if self._vocab is None:
+            vocab = {}
+            for name, q in VOCAB_QUERIES.items():
+                try:
+                    vocab[name] = [r["v"] for r in self.read(q) if r["v"]]
+                except Exception:  # vocabulary is a nice-to-have
+                    continue
+            self._vocab = vocab
+        return self._vocab
+
+    def stats(self) -> dict[str, int]:
+        rows = self.read("MATCH (n) RETURN labels(n)[0] AS label, count(*) AS n")
+        return {r["label"]: r["n"] for r in rows}
+
+    # -- Gemini ------------------------------------------------------------ #
+    def _call(self, prompt: str, system: str | None) -> str:
+        from google.genai import types
+
+        resp = self.client.models.generate_content(
+            model=self.model,
+            contents=prompt,
+            config=types.GenerateContentConfig(system_instruction=system, temperature=0),
+        )
+        return resp.text or ""
+
+    RETRY_DELAYS = (2, 5)  # seconds between retries on a busy model
+
+    def _call_with_retry(self, prompt: str, system: str | None) -> str:
+        for delay in (*self.RETRY_DELAYS, None):
+            try:
+                return self._call(prompt, system)
+            except Exception as exc:
+                if classify_error(str(exc)) not in ("gemini_busy", "gemini_quota") or delay is None:
+                    raise
+                time.sleep(delay)
+        raise RuntimeError("unreachable")
+
+    def _generate(self, prompt: str, system: str | None = None) -> str:
+        try:
+            return self._call_with_retry(prompt, system)
+        except Exception as exc:
+            kind = classify_error(str(exc))
+            if kind not in ("gemini_model", "gemini_busy"):
+                raise
+            # Model retired for this key, or still overloaded after retries:
+            # switch to another available Flash model and try once more.
+            names = [
+                m.name for m in self.client.models.list()
+                if "generateContent" in (getattr(m, "supported_actions", None) or ["generateContent"])
+            ]
+            fallback = pick_fallback_model(names, exclude=(self.model,))
+            if not fallback:
+                raise
+            self.model = fallback
+            return self._call_with_retry(prompt, system)
+
+    def text_to_cypher(self, question: str, previous: str = "", error: str = "") -> str:
+        prompt = build_cypher_prompt(question, self.vocabulary())
+        if error:
+            prompt += (
+                f"\n-- Your previous attempt failed.\n-- Query:\n{previous}\n"
+                f"-- Error: {error}\n-- Return a corrected query.\nCypher:\n"
+            )
+        return extract_cypher(self._generate(prompt))
+
+    def grounded_answer(self, question: str, rows: list[dict]) -> str:
+        context = json.dumps(rows, ensure_ascii=False, default=str)
+        if len(context) > MAX_CONTEXT_CHARS:
+            context = context[:MAX_CONTEXT_CHARS] + " …(truncated)"
+        prompt = f"Question: {question}\n\nRetrieved records ({len(rows)}):\n{context}"
+        return self._generate(prompt, system=ANSWER_RULES)
+
+    # -- End to end -------------------------------------------------------- #
+    def ask(
+        self,
+        question: str,
+        max_attempts: int = 2,
+        on_step: Callable[[str], None] | None = None,
+    ) -> GraphRAGResult:
+        """Run the pipeline. ``on_step`` receives a short progress line per stage."""
+        started = time.monotonic()
+
+        def step(msg: str) -> None:
+            if on_step:
+                on_step(f"{msg} · {time.monotonic() - started:.1f}s")
+
+        res = GraphRAGResult(question=question)
+        if self._vocab is None:
+            self.vocabulary()
+            step(f"Loaded live vocabulary from Neo4j ({sum(map(len, self._vocab.values()))} values)")
+        error = ""
+        for attempt in range(1, max_attempts + 1):
+            res.attempts = attempt
+            try:
+                step(f"Asking {self.model} to write Cypher" + (" (self-correction)" if error else ""))
+                res.cypher = self.text_to_cypher(question, res.cypher, error)
+                if not is_read_only(res.cypher):
+                    raise ValueError("Generated query is not read-only; refusing to run it.")
+                res.cypher = ensure_limit(res.cypher)
+                step("Cypher ready, running it in Neo4j")
+                res.rows = self.read(res.cypher)
+                step(f"Neo4j returned {len(res.rows)} rows")
+                error = ""
+                break
+            except Exception as exc:
+                error = str(exc)
+                step(f"Failed: {error[:160]}")
+                if classify_error(error) != "other":
+                    break  # infrastructure failure (Gemini / Neo4j): don't ask the LLM to "fix" it
+                # otherwise: a bad query — retry once with the error fed back
+        res.model = self.model
+        if error:
+            res.error = error
+            return res
+        res.coins = collect_coins(res.rows)
+        try:
+            step(f"Asking {self.model} for a grounded answer")
+            res.answer = self.grounded_answer(question, res.rows)
+            step("Answer ready")
+        except Exception as exc:  # facts are retrieved; still show them
+            res.answer_error = str(exc)
+        res.model = self.model
+        return res

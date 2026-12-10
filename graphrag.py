@@ -19,6 +19,14 @@ from typing import Any, Callable
 MODEL = "gemini-3.5-flash-lite"
 OPENROUTER_MODEL = "recursive/flint-v1.1:free"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+# All entries are text-capable, zero-priced models in OpenRouter's catalogue.
+# The free router can route to additional free models when named ones are busy.
+OPENROUTER_FREE_FALLBACKS = (
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "liquid/lfm-3-1.7b:free",
+    "openrouter/free",
+)
 MAX_ROWS = 50          # hard cap applied to every generated query
 MAX_CONTEXT_CHARS = 30_000
 
@@ -296,6 +304,16 @@ class GraphRAGResult:
     fallback_reason: str = ""
 
 
+class OpenRouterError(RuntimeError):
+    """Provider failure with a safe code; never include response bodies or keys."""
+
+    def __init__(self, code: int | str, retryable: bool = False):
+        self.code = code
+        self.retryable = retryable
+        super().__init__(f"OpenRouter HTTP {code}" if isinstance(code, int)
+                         else f"OpenRouter returned {code}")
+
+
 class GraphRAG:
     def __init__(self, driver, genai_client, model: str = MODEL, database: str | None = None,
                  openrouter_key: str | None = None, openrouter_model: str = OPENROUTER_MODEL):
@@ -362,16 +380,17 @@ class GraphRAG:
                 time.sleep(delay)
         raise RuntimeError("unreachable")
 
-    def _openrouter_call(self, prompt: str, system: str | None) -> str:
+    def _openrouter_call(self, prompt: str, system: str | None, model: str | None = None) -> tuple[str, str]:
+        selected = model or self.openrouter_model
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
         body = json.dumps({
-            "model": self.openrouter_model,
+            "model": selected,
             "messages": messages,
             "temperature": 0,
-            "max_tokens": 1200,
+            "max_tokens": 2400,
         }).encode("utf-8")
         request = urllib.request.Request(
             OPENROUTER_URL,
@@ -388,11 +407,38 @@ class GraphRAG:
             with urllib.request.urlopen(request, timeout=60) as response:
                 payload = json.load(response)
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"OpenRouter HTTP {exc.code}") from None
-        content = payload["choices"][0]["message"]["content"]
+            raise OpenRouterError(exc.code, retryable=exc.code in (408, 429, 500, 502, 503, 504)) from None
+        except (TimeoutError, urllib.error.URLError):
+            raise OpenRouterError("network/timeout", retryable=True) from None
+        try:
+            choice = payload["choices"][0]
+            content = choice["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            raise OpenRouterError("an invalid response", retryable=True) from None
         if not isinstance(content, str) or not content.strip():
-            raise ValueError("OpenRouter returned no text")
-        return content
+            raise OpenRouterError("no text", retryable=True)
+        if choice.get("finish_reason") == "length":
+            raise OpenRouterError("a truncated response", retryable=True)
+        served_model = payload.get("model")
+        return content, served_model if isinstance(served_model, str) else selected
+
+    def _openrouter_generate(self, prompt: str, system: str | None) -> str:
+        models = tuple(dict.fromkeys((self.openrouter_model, *OPENROUTER_FREE_FALLBACKS)))
+        for model in models:
+            self.on_provider_step(f"Trying OpenRouter free model {model}")
+            try:
+                text, served_model = self._openrouter_call(prompt, system, model=model)
+            except OpenRouterError as exc:
+                if not exc.retryable:
+                    raise  # 401/403 or bad request: rotating models cannot fix this
+                self.on_provider_step(f"{model} unavailable ({exc}); trying another free model")
+                if model == models[-1]:
+                    raise
+                continue
+            self.last_provider, self.last_model = "OpenRouter", served_model
+            self.on_provider_step(f"OpenRouter free model responding ({served_model})")
+            return text
+        raise RuntimeError("No available OpenRouter free model")
 
     def _generate(self, prompt: str, system: str | None = None) -> str:
         if self.client is not None:
@@ -430,10 +476,7 @@ class GraphRAG:
             self.on_provider_step("Gemini not used (no usable API key); trying OpenRouter free model")
         if not self.openrouter_key:
             raise RuntimeError("No available LLM provider configured")
-        text = self._openrouter_call(prompt, system)
-        self.last_provider, self.last_model = "OpenRouter", self.openrouter_model
-        self.on_provider_step(f"OpenRouter free model responding ({self.openrouter_model})")
-        return text
+        return self._openrouter_generate(prompt, system)
 
     def text_to_cypher(self, question: str, previous: str = "", error: str = "") -> str:
         prompt = build_cypher_prompt(question, self.vocabulary())

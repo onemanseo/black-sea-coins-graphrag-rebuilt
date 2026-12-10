@@ -1,9 +1,11 @@
 """Fallback integration tests, with no live graph or model dependency."""
 import json
 import unittest
+import urllib.error
+from email.message import Message
 from unittest.mock import Mock, patch
 
-from graphrag import GraphRAG, classify_error
+from graphrag import GraphRAG, OpenRouterError, classify_error
 
 
 class FallbackTests(unittest.TestCase):
@@ -12,8 +14,8 @@ class FallbackTests(unittest.TestCase):
 
     def test_openrouter_only_generates_cypher_and_grounded_answer(self):
         engine = self.engine()
-        replies = [b'{"choices":[{"message":{"content":"MATCH (c:Coin) RETURN c LIMIT 1"}}]}',
-                   b'{"choices":[{"message":{"content":"One coin in the graph."}}]}']
+        replies = [b'{"model":"recursive/flint-v1.1:free","choices":[{"message":{"content":"MATCH (c:Coin) RETURN c LIMIT 1"}}]}',
+                   b'{"model":"recursive/flint-v1.1:free","choices":[{"message":{"content":"One coin in the graph."}}]}']
         class Response:
             def __init__(self, data): self.data = data
             def __enter__(self): return self
@@ -31,7 +33,7 @@ class FallbackTests(unittest.TestCase):
     def test_gemini_quota_falls_back_to_free_openrouter(self):
         engine = self.engine(gemini=Mock())
         with patch.object(engine, "_call_with_retry", side_effect=RuntimeError("429 RESOURCE_EXHAUSTED")):
-            with patch.object(engine, "_openrouter_call", return_value="MATCH (c:Coin) RETURN c") as fallback:
+            with patch.object(engine, "_openrouter_call", return_value=("MATCH (c:Coin) RETURN c", "recursive/flint-v1.1:free")) as fallback:
                 self.assertIn("MATCH", engine._generate("question"))
         fallback.assert_called_once()
         self.assertEqual(engine.last_provider, "OpenRouter")
@@ -41,7 +43,7 @@ class FallbackTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 engine = self.engine(gemini=Mock())
                 with patch.object(engine, "_call_with_retry", side_effect=RuntimeError(reason)):
-                    with patch.object(engine, "_openrouter_call", return_value="ok"):
+                    with patch.object(engine, "_openrouter_call", return_value=("ok", "recursive/flint-v1.1:free")):
                         self.assertEqual(engine._generate("question"), "ok")
 
     def test_bad_key_falls_back_to_free_model(self):
@@ -49,7 +51,7 @@ class FallbackTests(unittest.TestCase):
         for reason in ("API_KEY_INVALID", "401 UNAUTHENTICATED. API key not valid.", "PERMISSION_DENIED"):
             with self.subTest(reason=reason):
                 with patch.object(engine, "_call_with_retry", side_effect=RuntimeError(reason)):
-                    with patch.object(engine, "_openrouter_call", return_value="MATCH (c:Coin) RETURN c") as fallback:
+                    with patch.object(engine, "_openrouter_call", return_value=("MATCH (c:Coin) RETURN c", "recursive/flint-v1.1:free")) as fallback:
                         self.assertIn("MATCH", engine._generate("question"))
                 fallback.assert_called_once()
                 self.assertEqual(engine.last_provider, "OpenRouter")
@@ -65,14 +67,72 @@ class FallbackTests(unittest.TestCase):
         engine = self.engine(gemini=None)
         messages = []
         engine.on_provider_step = messages.append
-        with patch.object(engine, "_openrouter_call", return_value="ok"):
+        with patch.object(engine, "_openrouter_call", return_value=("ok", "recursive/flint-v1.1:free")):
             self.assertEqual(engine._generate("question"), "ok")
         self.assertIn("Gemini not used", messages[0])
-        self.assertIn("OpenRouter free model responding", messages[1])
+        self.assertTrue(any("OpenRouter free model responding" in message for message in messages))
 
     def test_paid_fallback_rejected(self):
         with self.assertRaisesRegex(ValueError, "free model"):
             self.engine(model="some/paid-model")
+
+    def test_rotates_after_rate_limit_and_tracks_actual_model(self):
+        engine = self.engine()
+        messages = []
+        engine.on_provider_step = messages.append
+        with patch.object(engine, "_openrouter_call", side_effect=[
+            OpenRouterError(429, retryable=True), ("MATCH (c:Coin) RETURN c", "nvidia/nemotron-3.5-lightning:free")
+        ]) as call:
+            self.assertIn("MATCH", engine._generate("coins"))
+        self.assertEqual(call.call_args_list[0].kwargs["model"], "recursive/flint-v1.1:free")
+        self.assertEqual(call.call_args_list[1].kwargs["model"], "nvidia/nemotron-3.5-lightning:free")
+        self.assertEqual(engine.last_model, "nvidia/nemotron-3.5-lightning:free")
+        self.assertTrue(any("HTTP 429" in message for message in messages))
+
+    def test_auth_error_does_not_rotate_and_exposes_status(self):
+        engine = self.engine()
+        with patch.object(engine, "_openrouter_call", side_effect=OpenRouterError(401)) as call:
+            with self.assertRaisesRegex(OpenRouterError, "OpenRouter HTTP 401"):
+                engine._generate("coins")
+        call.assert_called_once()
+
+    def test_second_stage_rotates_without_losing_rows(self):
+        engine = self.engine()
+        engine._vocab = {}
+        engine.read = Mock(return_value=[{"title": "Olbia Bronze"}])
+        with patch.object(engine, "_openrouter_call", side_effect=[
+            ("MATCH (c:Coin) RETURN c", "recursive/flint-v1.1:free"),
+            OpenRouterError(503, retryable=True),
+            ("One Olbia Bronze coin.", "nvidia/nemotron-3.5-lightning:free"),
+        ]):
+            result = engine.ask("What coins?", max_attempts=1)
+        self.assertEqual(result.rows, [{"title": "Olbia Bronze"}])
+        self.assertEqual(result.answer, "One Olbia Bronze coin.")
+        self.assertEqual(result.model, "nvidia/nemotron-3.5-lightning:free")
+        self.assertIsNone(result.answer_error)
+
+    def test_missing_text_rotates_and_truncated_answer_is_rejected(self):
+        engine = self.engine()
+        class Response:
+            def __init__(self, data): self.data = data
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, *args): return self.data
+        replies = [Response(b'{"choices":[{"message":{"content":"","reasoning":"thinking"},"finish_reason":"length"}]}'),
+                   Response(b'{"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"message":{"content":"Answer"},"finish_reason":"stop"}]}')]
+        with patch("urllib.request.urlopen", side_effect=replies):
+            self.assertEqual(engine._generate("question"), "Answer")
+        self.assertEqual(engine.last_model, "nvidia/nemotron-3.5-lightning:free")
+
+    def test_http_error_codes_without_response_body(self):
+        engine = self.engine()
+        for code, retryable in ((401, False), (429, True), (503, True)):
+            with self.subTest(code=code):
+                with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("url", code, "", Message(), None)):
+                    with self.assertRaises(OpenRouterError) as error:
+                        engine._openrouter_call("question", None)
+                self.assertEqual(error.exception.code, code)
+                self.assertEqual(error.exception.retryable, retryable)
 
     def test_openrouter_failure_not_retried_as_cypher(self):
         self.assertEqual(classify_error("OpenRouter HTTP 429"), "openrouter")

@@ -89,7 +89,7 @@ T = {
                         "Set GEMINI_MODEL in the app secrets.",
         "gemini_key": "Gemini is unavailable (invalid or inaccessible key). Check GEMINI_API_KEY and OPENROUTER_API_KEY in app secrets.",
         "timeout": "A request timed out (model provider or Neo4j). Please try again.",
-        "openrouter": "OpenRouter's free model is unavailable right now. Please try again later.",
+        "openrouter": "OpenRouter could not answer. Check the error code below; the app tries other free models for temporary failures.",
         "other": "Something went wrong.",
     },
     "answer_failed": "The facts below come straight from Neo4j; the AI summary could not be generated",

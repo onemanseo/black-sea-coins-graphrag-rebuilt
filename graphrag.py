@@ -17,16 +17,17 @@ from typing import Any, Callable
 # for new API keys over time, so GraphRAG also falls back to the newest available
 # "flash" model when the configured one returns 404 NOT_FOUND.
 MODEL = "gemini-3.5-flash-lite"
-OPENROUTER_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+OPENROUTER_MODEL = "recursive/flint-v1.1:free"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-# All entries are text-capable, zero-priced models in OpenRouter's catalogue.
-# The free router can route to additional free models when named ones are busy.
+# Named fallbacks are text-capable, zero-priced models in OpenRouter's catalogue.
+# The free router is opt-in: it can route to slow reasoning-only completions.
 OPENROUTER_FREE_FALLBACKS = (
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "nvidia/nemotron-3.5-lightning:free",
-    "openrouter/free",
-    "recursive/flint-v1.1:free",
-    "liquid/lfm-3-1.7b:free",
 )
+# The router picks a model itself and can burn the entire request timeout on
+# reasoning without returning text; use it only if explicitly configured.
+OPENROUTER_REQUEST_TIMEOUT = 30
 MAX_ROWS = 50          # hard cap applied to every generated query
 MAX_CONTEXT_CHARS = 30_000
 
@@ -325,6 +326,8 @@ class GraphRAG:
         if not (openrouter_model == "openrouter/free" or openrouter_model.endswith(":free")):
             raise ValueError("OpenRouter fallback must use a free model")
         self.openrouter_model = openrouter_model
+        self._unavailable_models: dict[str, float] = {}
+        self._last_successful_openrouter_model: str | None = None
         self.last_provider = ""
         self.last_model = ""
         self.last_attempted_provider = ""
@@ -410,7 +413,7 @@ class GraphRAG:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            with urllib.request.urlopen(request, timeout=OPENROUTER_REQUEST_TIMEOUT) as response:
                 payload = json.load(response)
         except urllib.error.HTTPError as exc:
             # A 404 can mean this *model* is unavailable to this key or provider.
@@ -431,7 +434,13 @@ class GraphRAG:
         return content, served_model if isinstance(served_model, str) else selected
 
     def _openrouter_generate(self, prompt: str, system: str | None) -> str:
-        models = tuple(dict.fromkeys((self.openrouter_model, *OPENROUTER_FREE_FALLBACKS)))
+        models = tuple(dict.fromkeys((self._last_successful_openrouter_model, self.openrouter_model, *OPENROUTER_FREE_FALLBACKS)))
+        # A model that returned 404 should not be retried for the grounded answer.
+        # Recheck after a short cooldown rather than disabling it indefinitely.
+        now = time.monotonic()
+        models = tuple(model for model in models if model and self._unavailable_models.get(model, 0) <= now)
+        if not models:
+            raise OpenRouterError("no accessible free model")
         for model in models:
             self.last_attempted_provider, self.last_attempted_model = "OpenRouter", model
             self.on_provider_step(f"Trying OpenRouter free model {model}")
@@ -440,10 +449,13 @@ class GraphRAG:
             except OpenRouterError as exc:
                 if not exc.retryable:
                     raise  # 401/403 or bad request: rotating models cannot fix this
+                if exc.code == 404:
+                    self._unavailable_models[model] = time.monotonic() + 300
                 self.on_provider_step(f"{model} unavailable ({exc}); trying another free model")
                 if model == models[-1]:
                     raise
                 continue
+            self._last_successful_openrouter_model = model
             self.last_provider, self.last_model = "OpenRouter", served_model
             self.on_provider_step(f"OpenRouter free model responding ({served_model})")
             return text

@@ -5,7 +5,7 @@ import urllib.error
 from email.message import Message
 from unittest.mock import Mock, patch
 
-from graphrag import GraphRAG, OpenRouterError, classify_error
+from graphrag import GraphRAG, OPENROUTER_MODEL, OpenRouterError, classify_error
 
 
 class FallbackTests(unittest.TestCase):
@@ -29,6 +29,32 @@ class FallbackTests(unittest.TestCase):
         payload = json.loads(request.call_args_list[1].args[0].data)
         self.assertEqual(payload["messages"][0], {"role": "system", "content": "Only graph rows"})
         self.assertEqual(payload["model"], "recursive/flint-v1.1:free")
+
+    def test_fast_default_disables_reasoning_in_request(self):
+        engine = GraphRAG(Mock(), None, openrouter_key="test-key")
+        self.assertEqual(OPENROUTER_MODEL, "nvidia/nemotron-3-ultra-550b-a55b:free")
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, *args):
+                return b'{"model":"nvidia/nemotron-3-ultra-550b-a55b:free","choices":[{"message":{"content":"MATCH (c:Coin) RETURN c"},"finish_reason":"stop"}]}'
+        with patch("urllib.request.urlopen", return_value=Response()) as urlopen:
+            self.assertIn("MATCH", engine._generate("coins"))
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(payload["model"], OPENROUTER_MODEL)
+        self.assertEqual(payload["reasoning"], {"effort": "none"})
+
+    def test_custom_reasoning_model_does_not_get_unsupported_override(self):
+        engine = self.engine(model="recursive/flint-v1.1:free")
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, *args):
+                return b'{"model":"recursive/flint-v1.1:free","choices":[{"message":{"content":"MATCH (c:Coin) RETURN c"},"finish_reason":"stop"}]}'
+        with patch("urllib.request.urlopen", return_value=Response()) as urlopen:
+            engine._generate("coins")
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertNotIn("reasoning", payload)
 
     def test_gemini_quota_falls_back_to_free_openrouter(self):
         engine = self.engine(gemini=Mock())

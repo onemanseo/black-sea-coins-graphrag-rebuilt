@@ -2,7 +2,7 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from graphrag import run_graph_search
+from planner_pipeline import run_graph_search
 from gemini_service import PlannerProvider, ProviderRateLimitError
 
 

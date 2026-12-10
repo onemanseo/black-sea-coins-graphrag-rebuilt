@@ -30,9 +30,9 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(payload["messages"][0], {"role": "system", "content": "Only graph rows"})
         self.assertEqual(payload["model"], "recursive/flint-v1.1:free")
 
-    def test_fast_default_disables_reasoning_in_request(self):
-        engine = GraphRAG(Mock(), None, openrouter_key="test-key")
-        self.assertEqual(OPENROUTER_MODEL, "nvidia/nemotron-3-ultra-550b-a55b:free")
+    def test_supported_nvidia_model_disables_reasoning_in_request(self):
+        engine = self.engine(model="nvidia/nemotron-3-ultra-550b-a55b:free")
+        self.assertEqual(OPENROUTER_MODEL, "recursive/flint-v1.1:free")
         class Response:
             def __enter__(self): return self
             def __exit__(self, *args): return False
@@ -41,7 +41,7 @@ class FallbackTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=Response()) as urlopen:
             self.assertIn("MATCH", engine._generate("coins"))
         payload = json.loads(urlopen.call_args.args[0].data)
-        self.assertEqual(payload["model"], OPENROUTER_MODEL)
+        self.assertEqual(payload["model"], "nvidia/nemotron-3-ultra-550b-a55b:free")
         self.assertEqual(payload["reasoning"], {"effort": "none"})
 
     def test_custom_reasoning_model_does_not_get_unsupported_override(self):
@@ -107,50 +107,50 @@ class FallbackTests(unittest.TestCase):
         messages = []
         engine.on_provider_step = messages.append
         with patch.object(engine, "_openrouter_call", side_effect=[
-            OpenRouterError(429, retryable=True), ("MATCH (c:Coin) RETURN c", "nvidia/nemotron-3.5-lightning:free")
+            OpenRouterError(429, retryable=True), ("MATCH (c:Coin) RETURN c", "nvidia/nemotron-3-ultra-550b-a55b:free")
         ]) as call:
             self.assertIn("MATCH", engine._generate("coins"))
         self.assertEqual(call.call_args_list[0].kwargs["model"], "recursive/flint-v1.1:free")
-        self.assertEqual(call.call_args_list[1].kwargs["model"], "nvidia/nemotron-3.5-lightning:free")
-        self.assertEqual(engine.last_model, "nvidia/nemotron-3.5-lightning:free")
+        self.assertEqual(call.call_args_list[1].kwargs["model"], "nvidia/nemotron-3-ultra-550b-a55b:free")
+        self.assertEqual(engine.last_model, "nvidia/nemotron-3-ultra-550b-a55b:free")
         self.assertTrue(any("HTTP 429" in message for message in messages))
 
     def test_model_404_rotates_and_preserves_provider_diagnostics(self):
-        engine = self.engine(model="nvidia/nemotron-3-ultra-550b-a55b:free")
+        engine = self.engine(model="recursive/flint-v1.1:free")
         engine._vocab = {}
         statuses = []
         with patch.object(engine, "_openrouter_call", side_effect=[
             OpenRouterError(404, retryable=True),
-            ("MATCH (c:Coin) RETURN c", "nvidia/nemotron-3.5-lightning:free"),
+            ("MATCH (c:Coin) RETURN c", "nvidia/nemotron-3-ultra-550b-a55b:free"),
         ]) as call:
             engine.on_provider_step = statuses.append
             self.assertIn("MATCH", engine._generate("coins"))
-        self.assertEqual(call.call_args_list[1].kwargs["model"], "nvidia/nemotron-3.5-lightning:free")
+        self.assertEqual(call.call_args_list[1].kwargs["model"], "nvidia/nemotron-3-ultra-550b-a55b:free")
         self.assertEqual(engine.last_provider, "OpenRouter")
         self.assertTrue(any("HTTP 404" in message for message in statuses))
 
     def test_http_404_response_rotates_in_real_call_path(self):
-        engine = self.engine(model="nvidia/nemotron-3-ultra-550b-a55b:free")
+        engine = self.engine(model="recursive/flint-v1.1:free")
         class Response:
             def __enter__(self): return self
             def __exit__(self, *args): return False
             def read(self, *args):
-                return b'{"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"message":{"content":"MATCH (c:Coin) RETURN c"},"finish_reason":"stop"}]}'
+                return b'{"model":"nvidia/nemotron-3-ultra-550b-a55b:free","choices":[{"message":{"content":"MATCH (c:Coin) RETURN c"},"finish_reason":"stop"}]}'
         error = urllib.error.HTTPError("url", 404, "model not available", Message(), None)
         with patch("urllib.request.urlopen", side_effect=[error, Response()]) as urlopen:
             self.assertIn("MATCH", engine._generate("coins"))
         requested = [json.loads(call.args[0].data)["model"] for call in urlopen.call_args_list]
-        self.assertEqual(requested, ["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-lightning:free"])
+        self.assertEqual(requested, ["recursive/flint-v1.1:free", "nvidia/nemotron-3-ultra-550b-a55b:free"])
 
     def test_all_model_404s_report_last_openrouter_model_not_gemini(self):
         engine = self.engine(model="nvidia/nemotron-3-ultra-550b-a55b:free")
         engine._vocab = {}
         with patch.object(engine, "_openrouter_call", side_effect=OpenRouterError(404, retryable=True)) as call:
             result = engine.ask("coins", max_attempts=1)
-        self.assertEqual(call.call_count, 5)
+        self.assertEqual(call.call_count, 2)
         self.assertEqual(result.error, "OpenRouter HTTP 404")
         self.assertEqual(result.provider, "OpenRouter")
-        self.assertEqual(result.model, "liquid/lfm-3-1.7b:free")
+        self.assertEqual(result.model, "nvidia/nemotron-3.5-lightning:free")
         self.assertEqual(result.rows, [])
 
     def test_auth_error_does_not_rotate_and_exposes_status(self):
@@ -159,6 +159,42 @@ class FallbackTests(unittest.TestCase):
             with self.assertRaisesRegex(OpenRouterError, "OpenRouter HTTP 401"):
                 engine._generate("coins")
         call.assert_called_once()
+
+    def test_second_stage_reuses_success_and_skips_failed_models(self):
+        engine = self.engine(model="recursive/flint-v1.1:free")
+        engine._vocab = {}
+        engine.read = Mock(return_value=[{"title": "Olbia Bronze"}])
+        with patch.object(engine, "_openrouter_call", side_effect=[
+            OpenRouterError(404, retryable=True),
+            ("MATCH (c:Coin) RETURN c", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+            ("Olbia Bronze.", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        ]) as call:
+            result = engine.ask("What coins?", max_attempts=1)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.answer, "Olbia Bronze.")
+        requested = [x.kwargs["model"] for x in call.call_args_list]
+        self.assertEqual(requested, [
+            "recursive/flint-v1.1:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+        ])
+
+    def test_router_only_used_on_explicit_override(self):
+        engine = self.engine(model="openrouter/free")
+        with patch.object(engine, "_openrouter_call", return_value=("ok", "recursive/flint-v1.1:free")) as call:
+            self.assertEqual(engine._generate("coins"), "ok")
+        self.assertEqual(call.call_args.kwargs["model"], "openrouter/free")
+
+    def test_request_timeout_is_bounded(self):
+        engine = self.engine()
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, *args):
+                return b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
+        with patch("urllib.request.urlopen", return_value=Response()) as urlopen:
+            engine._openrouter_call("coins", None)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 30)
 
     def test_second_stage_rotates_without_losing_rows(self):
         engine = self.engine()

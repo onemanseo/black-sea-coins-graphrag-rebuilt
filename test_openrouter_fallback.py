@@ -115,6 +115,44 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(engine.last_model, "nvidia/nemotron-3.5-lightning:free")
         self.assertTrue(any("HTTP 429" in message for message in messages))
 
+    def test_model_404_rotates_and_preserves_provider_diagnostics(self):
+        engine = self.engine(model="nvidia/nemotron-3-ultra-550b-a55b:free")
+        engine._vocab = {}
+        statuses = []
+        with patch.object(engine, "_openrouter_call", side_effect=[
+            OpenRouterError(404, retryable=True),
+            ("MATCH (c:Coin) RETURN c", "nvidia/nemotron-3.5-lightning:free"),
+        ]) as call:
+            engine.on_provider_step = statuses.append
+            self.assertIn("MATCH", engine._generate("coins"))
+        self.assertEqual(call.call_args_list[1].kwargs["model"], "nvidia/nemotron-3.5-lightning:free")
+        self.assertEqual(engine.last_provider, "OpenRouter")
+        self.assertTrue(any("HTTP 404" in message for message in statuses))
+
+    def test_http_404_response_rotates_in_real_call_path(self):
+        engine = self.engine(model="nvidia/nemotron-3-ultra-550b-a55b:free")
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, *args):
+                return b'{"model":"nvidia/nemotron-3.5-lightning:free","choices":[{"message":{"content":"MATCH (c:Coin) RETURN c"},"finish_reason":"stop"}]}'
+        error = urllib.error.HTTPError("url", 404, "model not available", Message(), None)
+        with patch("urllib.request.urlopen", side_effect=[error, Response()]) as urlopen:
+            self.assertIn("MATCH", engine._generate("coins"))
+        requested = [json.loads(call.args[0].data)["model"] for call in urlopen.call_args_list]
+        self.assertEqual(requested, ["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-lightning:free"])
+
+    def test_all_model_404s_report_last_openrouter_model_not_gemini(self):
+        engine = self.engine(model="nvidia/nemotron-3-ultra-550b-a55b:free")
+        engine._vocab = {}
+        with patch.object(engine, "_openrouter_call", side_effect=OpenRouterError(404, retryable=True)) as call:
+            result = engine.ask("coins", max_attempts=1)
+        self.assertEqual(call.call_count, 5)
+        self.assertEqual(result.error, "OpenRouter HTTP 404")
+        self.assertEqual(result.provider, "OpenRouter")
+        self.assertEqual(result.model, "liquid/lfm-3-1.7b:free")
+        self.assertEqual(result.rows, [])
+
     def test_auth_error_does_not_rotate_and_exposes_status(self):
         engine = self.engine()
         with patch.object(engine, "_openrouter_call", side_effect=OpenRouterError(401)) as call:
@@ -152,7 +190,7 @@ class FallbackTests(unittest.TestCase):
 
     def test_http_error_codes_without_response_body(self):
         engine = self.engine()
-        for code, retryable in ((401, False), (429, True), (503, True)):
+        for code, retryable in ((401, False), (404, True), (429, True), (503, True)):
             with self.subTest(code=code):
                 with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("url", code, "", Message(), None)):
                     with self.assertRaises(OpenRouterError) as error:

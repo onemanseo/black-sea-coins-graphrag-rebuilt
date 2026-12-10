@@ -274,7 +274,7 @@ if run and engine is not None:
             )
 
     if result is not None:
-        if result.provider == "OpenRouter":
+        if result.provider == "OpenRouter" and not result.error:
             reason = result.fallback_reason.replace("gemini_", "").replace("_", " ") if result.fallback_reason else "no usable API key"
             st.info(f"Gemini not used ({reason}). OpenRouter free model is handling this search.")
         with st.expander(t["expander"]):

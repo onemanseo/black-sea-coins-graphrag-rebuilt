@@ -327,6 +327,8 @@ class GraphRAG:
         self.openrouter_model = openrouter_model
         self.last_provider = ""
         self.last_model = ""
+        self.last_attempted_provider = ""
+        self.last_attempted_model = ""
         self.last_fallback_reason = ""
         self.on_provider_step: Callable[[str], None] = lambda _message: None
         self._vocab: dict[str, list[str]] | None = None
@@ -411,7 +413,9 @@ class GraphRAG:
             with urllib.request.urlopen(request, timeout=60) as response:
                 payload = json.load(response)
         except urllib.error.HTTPError as exc:
-            raise OpenRouterError(exc.code, retryable=exc.code in (408, 429, 500, 502, 503, 504)) from None
+            # A 404 can mean this *model* is unavailable to this key or provider.
+            # Keep account-level auth errors terminal; try the next free model.
+            raise OpenRouterError(exc.code, retryable=exc.code in (404, 408, 429, 500, 502, 503, 504)) from None
         except (TimeoutError, urllib.error.URLError):
             raise OpenRouterError("network/timeout", retryable=True) from None
         try:
@@ -429,6 +433,7 @@ class GraphRAG:
     def _openrouter_generate(self, prompt: str, system: str | None) -> str:
         models = tuple(dict.fromkeys((self.openrouter_model, *OPENROUTER_FREE_FALLBACKS)))
         for model in models:
+            self.last_attempted_provider, self.last_attempted_model = "OpenRouter", model
             self.on_provider_step(f"Trying OpenRouter free model {model}")
             try:
                 text, served_model = self._openrouter_call(prompt, system, model=model)
@@ -514,6 +519,8 @@ class GraphRAG:
 
         res = GraphRAGResult(question=question)
         self.on_provider_step = step
+        self.last_provider = self.last_model = ""
+        self.last_attempted_provider = self.last_attempted_model = ""
         self.last_fallback_reason = ""
         if self._vocab is None:
             self.vocabulary()
@@ -538,8 +545,8 @@ class GraphRAG:
                 if classify_error(error) != "other":
                     break  # infrastructure failure (Gemini / Neo4j): don't ask the LLM to "fix" it
                 # otherwise: a bad query — retry once with the error fed back
-        res.model = self.last_model or self.model
-        res.provider = self.last_provider
+        res.model = self.last_model or self.last_attempted_model or self.model
+        res.provider = self.last_provider or self.last_attempted_provider
         res.fallback_reason = self.last_fallback_reason
         if error:
             res.error = error
@@ -551,7 +558,7 @@ class GraphRAG:
             step("Answer ready")
         except Exception as exc:  # facts are retrieved; still show them
             res.answer_error = str(exc)
-        res.model = self.last_model or self.model
-        res.provider = self.last_provider
+        res.model = self.last_model or self.last_attempted_model or self.model
+        res.provider = self.last_provider or self.last_attempted_provider
         res.fallback_reason = self.last_fallback_reason
         return res

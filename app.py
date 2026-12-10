@@ -87,7 +87,7 @@ T = {
                         "Please try again in a minute.",
         "gemini_model": "The configured Gemini model is not available for this API key. "
                         "Set GEMINI_MODEL in the app secrets.",
-        "gemini_key": "The Gemini API key is missing or invalid. Check GEMINI_API_KEY in the app secrets.",
+        "gemini_key": "Gemini is unavailable (invalid or inaccessible key). Check GEMINI_API_KEY and OPENROUTER_API_KEY in app secrets.",
         "timeout": "A request timed out (model provider or Neo4j). Please try again.",
         "openrouter": "OpenRouter's free model is unavailable right now. Please try again later.",
         "other": "Something went wrong.",
@@ -210,6 +210,8 @@ st.markdown(t["subtitle"])
 engine = get_engine()
 if engine is None:
     st.warning(t["config_missing"])
+elif not secret("GEMINI_API_KEY"):
+    st.info("Gemini not used (no usable API key configured). OpenRouter free model is ready.")
 
 if "question" not in st.session_state:
     st.session_state.question = ""
@@ -272,6 +274,9 @@ if run and engine is not None:
             )
 
     if result is not None:
+        if result.provider == "OpenRouter":
+            reason = result.fallback_reason.replace("gemini_", "").replace("_", " ") if result.fallback_reason else "no usable API key"
+            st.info(f"Gemini not used ({reason}). OpenRouter free model is handling this search.")
         with st.expander(t["expander"]):
             st.code(result.cypher or "—", language="cypher")
             st.caption(f"{len(result.rows)} rows · {result.attempts} {t['attempts']} · provider: {result.provider or '—'} · model: {result.model}")

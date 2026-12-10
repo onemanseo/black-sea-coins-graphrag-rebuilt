@@ -7,7 +7,7 @@ from graphrag import GraphRAG, classify_error
 
 
 class FallbackTests(unittest.TestCase):
-    def engine(self, gemini=None, key="test-key", model="recursive/flint-v1.1:free"):
+    def engine(self, gemini=None, key: str | None = "test-key", model="recursive/flint-v1.1:free"):
         return GraphRAG(Mock(), gemini, openrouter_key=key, openrouter_model=model)
 
     def test_openrouter_only_generates_cypher_and_grounded_answer(self):
@@ -44,21 +44,40 @@ class FallbackTests(unittest.TestCase):
                     with patch.object(engine, "_openrouter_call", return_value="ok"):
                         self.assertEqual(engine._generate("question"), "ok")
 
-    def test_bad_key_is_not_hidden(self):
+    def test_bad_key_falls_back_to_free_model(self):
         engine = self.engine(gemini=Mock())
-        with patch.object(engine, "_call_with_retry", side_effect=RuntimeError("API_KEY_INVALID")):
-            with patch.object(engine, "_openrouter_call") as fallback:
-                with self.assertRaisesRegex(RuntimeError, "API_KEY_INVALID"):
-                    engine._generate("question")
-        fallback.assert_not_called()
+        for reason in ("API_KEY_INVALID", "401 UNAUTHENTICATED. API key not valid.", "PERMISSION_DENIED"):
+            with self.subTest(reason=reason):
+                with patch.object(engine, "_call_with_retry", side_effect=RuntimeError(reason)):
+                    with patch.object(engine, "_openrouter_call", return_value="MATCH (c:Coin) RETURN c") as fallback:
+                        self.assertIn("MATCH", engine._generate("question"))
+                fallback.assert_called_once()
+                self.assertEqual(engine.last_provider, "OpenRouter")
+                self.assertEqual(engine.last_fallback_reason, "gemini_key")
+
+    def test_bad_key_without_openrouter_is_reported(self):
+        engine = self.engine(gemini=Mock(), key=None)
+        with patch.object(engine, "_call_with_retry", side_effect=RuntimeError("401 UNAUTHENTICATED")):
+            with self.assertRaisesRegex(RuntimeError, "401 UNAUTHENTICATED"):
+                engine._generate("question")
+
+    def test_openrouter_only_skips_gemini_and_emits_status(self):
+        engine = self.engine(gemini=None)
+        messages = []
+        engine.on_provider_step = messages.append
+        with patch.object(engine, "_openrouter_call", return_value="ok"):
+            self.assertEqual(engine._generate("question"), "ok")
+        self.assertIn("Gemini not used", messages[0])
+        self.assertIn("OpenRouter free model responding", messages[1])
 
     def test_paid_fallback_rejected(self):
         with self.assertRaisesRegex(ValueError, "free model"):
             self.engine(model="some/paid-model")
 
     def test_openrouter_failure_not_retried_as_cypher(self):
-        self.assertEqual(classify_error("OpenRouter HTTP 429"), "gemini_quota")
+        self.assertEqual(classify_error("OpenRouter HTTP 429"), "openrouter")
         self.assertEqual(classify_error("OpenRouter HTTP 401"), "openrouter")
+        self.assertEqual(classify_error("401 UNAUTHENTICATED. API key not valid."), "gemini_key")
 
 
 if __name__ == "__main__":

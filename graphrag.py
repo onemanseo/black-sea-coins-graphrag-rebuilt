@@ -17,15 +17,15 @@ from typing import Any, Callable
 # for new API keys over time, so GraphRAG also falls back to the newest available
 # "flash" model when the configured one returns 404 NOT_FOUND.
 MODEL = "gemini-3.5-flash-lite"
-OPENROUTER_MODEL = "recursive/flint-v1.1:free"
+OPENROUTER_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # All entries are text-capable, zero-priced models in OpenRouter's catalogue.
 # The free router can route to additional free models when named ones are busy.
 OPENROUTER_FREE_FALLBACKS = (
     "nvidia/nemotron-3.5-lightning:free",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "liquid/lfm-3-1.7b:free",
     "openrouter/free",
+    "recursive/flint-v1.1:free",
+    "liquid/lfm-3-1.7b:free",
 )
 MAX_ROWS = 50          # hard cap applied to every generated query
 MAX_CONTEXT_CHARS = 30_000
@@ -391,6 +391,10 @@ class GraphRAG:
             "messages": messages,
             "temperature": 0,
             "max_tokens": 2400,
+            **({"reasoning": {"effort": "none"}} if selected in (
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "nvidia/nemotron-3.5-lightning:free",
+            ) else {}),
         }).encode("utf-8")
         request = urllib.request.Request(
             OPENROUTER_URL,

@@ -10,7 +10,7 @@ import os
 
 import streamlit as st
 
-from graphrag import MODEL, GraphRAG, classify_error, format_period, image_url
+from graphrag import MODEL, OPENROUTER_MODEL, GraphRAG, classify_error, format_period, image_url
 
 # Source link is pinned to this rebuilt repository even when old Streamlit
 # secrets contain a GITHUB_URL copied from the original deployment.
@@ -63,7 +63,7 @@ st.markdown(
 T = {
     "title": "Ancient Black Sea Coins — Knowledge Graph & GraphRAG",
     "subtitle": (
-        "Ask in plain language (English, Russian or any other). Gemini writes a Cypher query, "
+        "Ask in plain language (English, Russian or any other). Gemini (or the OpenRouter free fallback) writes a Cypher query, "
         "Neo4j returns facts, and the answer is grounded **only** in those facts — every coin links to Numista "
         "for verification."
     ),
@@ -77,7 +77,7 @@ T = {
     "coins": "Coins found",
     "none": "The graph returned no records for this query.",
     "error": "Could not answer",
-    "config_missing": "Set NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD and GEMINI_API_KEY in Streamlit secrets.",
+    "config_missing": "Set Neo4j credentials and GEMINI_API_KEY or OPENROUTER_API_KEY in Streamlit secrets.",
     "errors": {
         "neo4j": "The Neo4j database is unreachable. The free AuraDB instance pauses after "
                  "3 days of inactivity — watch the video walkthrough meanwhile.",
@@ -88,8 +88,8 @@ T = {
         "gemini_model": "The configured Gemini model is not available for this API key. "
                         "Set GEMINI_MODEL in the app secrets.",
         "gemini_key": "The Gemini API key is missing or invalid. Check GEMINI_API_KEY in the app secrets.",
-        "timeout": "A request timed out (Gemini or Neo4j). The progress log above shows which step; "
-                   "please try again.",
+        "timeout": "A request timed out (model provider or Neo4j). Please try again.",
+        "openrouter": "OpenRouter's free model is unavailable right now. Please try again later.",
         "other": "Something went wrong.",
     },
     "answer_failed": "The facts below come straight from Neo4j; the AI summary could not be generated",
@@ -128,10 +128,12 @@ def get_engine() -> GraphRAG | None:
     uri = secret("NEO4J_URI")
     user = secret("NEO4J_USERNAME") or secret("NEO4J_USER", "neo4j")
     pwd, key = secret("NEO4J_PASSWORD"), secret("GEMINI_API_KEY")
-    if not all([uri, pwd, key]):
+    openrouter_key = secret("OPENROUTER_API_KEY")
+    if not all([uri, pwd]) or not (key or openrouter_key):
         return None
-    from google import genai
-    from google.genai import types
+    if key:
+        from google import genai
+        from google.genai import types
     from neo4j import GraphDatabase
 
     # Fail fast instead of hanging: bounded connection and retry times.
@@ -144,9 +146,11 @@ def get_engine() -> GraphRAG | None:
     )
     return GraphRAG(
         driver,
-        genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60_000)),  # ms
+        genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60_000)) if key else None,
         model=secret("GEMINI_MODEL", MODEL),
         database=secret("NEO4J_DATABASE"),
+        openrouter_key=openrouter_key,
+        openrouter_model=secret("OPENROUTER_MODEL", OPENROUTER_MODEL) or OPENROUTER_MODEL,
     )
 
 
@@ -181,7 +185,7 @@ with st.sidebar:
     st.markdown(
         "1. Raw Numista JSON → entity normalisation  \n"
         "2. **Neo4j AuraDB** knowledge graph (7 labels · 6 relations)  \n"
-        "3. **Gemini Flash** Text-to-Cypher (read-only, self-correcting)  \n"
+        "3. **Gemini Flash → OpenRouter free fallback** Text-to-Cypher (read-only, self-correcting)  \n"
         "4. Grounded answer — zero outside knowledge"
     )
     st.graphviz_chart(SCHEMA_DOT, width="stretch")
@@ -270,7 +274,7 @@ if run and engine is not None:
     if result is not None:
         with st.expander(t["expander"]):
             st.code(result.cypher or "—", language="cypher")
-            st.caption(f"{len(result.rows)} rows · {result.attempts} {t['attempts']} · model: {result.model}")
+            st.caption(f"{len(result.rows)} rows · {result.attempts} {t['attempts']} · provider: {result.provider or '—'} · model: {result.model}")
             st.json(result.rows[:50], expanded=False)
 
         if result.error:

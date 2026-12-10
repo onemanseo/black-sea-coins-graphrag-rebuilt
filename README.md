@@ -6,7 +6,7 @@ This rebuilt repository runs the same Streamlit UI and GraphRAG search flow as t
 
 The sidebar shows the author card, architecture graph, Neo4j screenshot, and live graph counts. The main panel shows four example questions, a question form, progress, the generated Cypher and raw Neo4j rows, a grounded answer, and linked coin cards. The layout and visible copy follow the original `black-sea-coins-graphrag` app.
 
-Search uses Gemini to translate a natural-language question into Cypher using the graph schema and live vocabulary. The query is checked for write clauses and capped at 50 rows, then executed with Neo4j read routing. Neo4j syntax errors may be passed back for one correction attempt. A second Gemini call writes an answer from the retrieved rows only. The generated query and raw rows are visible for verification. This reproduces the original workflow; it does not guarantee that any model answer is infallible. Use a read-only Neo4j account for defense in depth.
+Search uses Gemini to translate a natural-language question into Cypher using the graph schema and live vocabulary. If Gemini is overloaded, out of quota, times out, or its model is unavailable, the app can fall back to OpenRouter's `recursive/flint-v1.1:free` model (tested with a live API request). The same fallback covers the grounded-answer call and works without a Gemini key. OpenRouter is used only when `OPENROUTER_API_KEY` is configured; `OPENROUTER_MODEL` may select another `:free` model or the `openrouter/free` router, but paid model IDs are rejected. Free models can be rate-limited or unavailable; their exact availability changes. A bad Gemini credential or unrelated error is not silently hidden by the fallback. The query is checked for write clauses and capped at 50 rows, then executed with Neo4j read routing. Neo4j syntax errors may be passed back for one correction attempt. A second model call writes an answer from the retrieved rows only. The generated query and raw rows are visible for verification. This reproduces the original workflow; it does not guarantee that any model answer is infallible. Use a read-only Neo4j account for defense in depth.
 
 The `planner_pipeline.py`, `search_plan.py`, `gemini_service.py`, and `graph_store.py` files retain the rebuilt project's earlier parameterized search implementation for reference and existing tests; the public `app.py` uses `graphrag.py`.
 
@@ -17,7 +17,8 @@ python -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 cp .streamlit/secrets.toml.example .streamlit/secrets.toml
-# Fill in NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD, GEMINI_API_KEY.
+# Fill in NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD, and
+# GEMINI_API_KEY and/or OPENROUTER_API_KEY.
 streamlit run app.py
 ```
 

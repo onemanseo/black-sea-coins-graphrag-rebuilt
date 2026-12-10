@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -15,6 +17,8 @@ from typing import Any, Callable
 # for new API keys over time, so GraphRAG also falls back to the newest available
 # "flash" model when the configured one returns 404 NOT_FOUND.
 MODEL = "gemini-3.5-flash-lite"
+OPENROUTER_MODEL = "recursive/flint-v1.1:free"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MAX_ROWS = 50          # hard cap applied to every generated query
 MAX_CONTEXT_CHARS = 30_000
 
@@ -221,6 +225,8 @@ def classify_error(message: str) -> str:
                             "SessionExpired", "DatabaseNotFound")) \
             or "routing information" in low or "failed to establish connection" in low:
         return "neo4j"
+    if "OpenRouter HTTP" in m or "OpenRouter returned" in m:
+        return "openrouter"
     return "other"
 
 
@@ -284,14 +290,22 @@ class GraphRAGResult:
     attempts: int = 0
     answer_error: str | None = None   # data retrieved, but the summary step failed
     model: str = ""
+    provider: str = ""
 
 
 class GraphRAG:
-    def __init__(self, driver, genai_client, model: str = MODEL, database: str | None = None):
+    def __init__(self, driver, genai_client, model: str = MODEL, database: str | None = None,
+                 openrouter_key: str | None = None, openrouter_model: str = OPENROUTER_MODEL):
         self.driver = driver
         self.database = database or None  # Aura: database name = instance id
         self.client = genai_client
         self.model = model
+        self.openrouter_key = openrouter_key
+        if not (openrouter_model == OPENROUTER_MODEL or openrouter_model.endswith(":free")):
+            raise ValueError("OpenRouter fallback must use a free model")
+        self.openrouter_model = openrouter_model
+        self.last_provider = ""
+        self.last_model = ""
         self._vocab: dict[str, list[str]] | None = None
 
     # -- Neo4j ------------------------------------------------------------- #
@@ -341,24 +355,68 @@ class GraphRAG:
                 time.sleep(delay)
         raise RuntimeError("unreachable")
 
-    def _generate(self, prompt: str, system: str | None = None) -> str:
+    def _openrouter_call(self, prompt: str, system: str | None) -> str:
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+        body = json.dumps({
+            "model": self.openrouter_model,
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": 1200,
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            OPENROUTER_URL,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {self.openrouter_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://github.com/onemanseo/black-sea-coins-graphrag-rebuilt",
+                "X-Title": "Black Sea Coins GraphRAG",
+            },
+            method="POST",
+        )
         try:
-            return self._call_with_retry(prompt, system)
-        except Exception as exc:
-            kind = classify_error(str(exc))
-            if kind not in ("gemini_model", "gemini_busy"):
-                raise
-            # Model retired for this key, or still overloaded after retries:
-            # switch to another available Flash model and try once more.
-            names = [
-                m.name for m in self.client.models.list()
-                if "generateContent" in (getattr(m, "supported_actions", None) or ["generateContent"])
-            ]
-            fallback = pick_fallback_model(names, exclude=(self.model,))
-            if not fallback:
-                raise
-            self.model = fallback
-            return self._call_with_retry(prompt, system)
+            with urllib.request.urlopen(request, timeout=60) as response:
+                payload = json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"OpenRouter HTTP {exc.code}") from None
+        content = payload["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("OpenRouter returned no text")
+        return content
+
+    def _generate(self, prompt: str, system: str | None = None) -> str:
+        if self.client is not None:
+            try:
+                text = self._call_with_retry(prompt, system)
+            except Exception as exc:
+                kind = classify_error(str(exc))
+                if kind in ("gemini_model", "gemini_busy"):
+                    try:
+                        names = [
+                            m.name for m in self.client.models.list()
+                            if "generateContent" in (getattr(m, "supported_actions", None) or ["generateContent"])
+                        ]
+                        fallback = pick_fallback_model(names, exclude=(self.model,))
+                        if fallback:
+                            self.model = fallback
+                            text = self._call_with_retry(prompt, system)
+                            self.last_provider, self.last_model = "Gemini", self.model
+                            return text
+                    except Exception:
+                        pass
+                if not self.openrouter_key or kind not in ("gemini_model", "gemini_busy", "gemini_quota", "timeout"):
+                    raise
+            else:
+                self.last_provider, self.last_model = "Gemini", self.model
+                return text
+        if not self.openrouter_key:
+            raise RuntimeError("No available LLM provider configured")
+        text = self._openrouter_call(prompt, system)
+        self.last_provider, self.last_model = "OpenRouter", self.openrouter_model
+        return text
 
     def text_to_cypher(self, question: str, previous: str = "", error: str = "") -> str:
         prompt = build_cypher_prompt(question, self.vocabulary())
@@ -414,7 +472,8 @@ class GraphRAG:
                 if classify_error(error) != "other":
                     break  # infrastructure failure (Gemini / Neo4j): don't ask the LLM to "fix" it
                 # otherwise: a bad query — retry once with the error fed back
-        res.model = self.model
+        res.model = self.last_model or self.model
+        res.provider = self.last_provider
         if error:
             res.error = error
             return res
@@ -425,5 +484,6 @@ class GraphRAG:
             step("Answer ready")
         except Exception as exc:  # facts are retrieved; still show them
             res.answer_error = str(exc)
-        res.model = self.model
+        res.model = self.last_model or self.model
+        res.provider = self.last_provider
         return res

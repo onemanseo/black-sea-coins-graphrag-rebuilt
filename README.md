@@ -10,6 +10,12 @@ Search uses Gemini to translate a natural-language question into Cypher using th
 
 The `planner_pipeline.py`, `search_plan.py`, `gemini_service.py`, and `graph_store.py` files retain the rebuilt project's earlier parameterized search implementation for reference and existing tests; the public `app.py` uses `graphrag.py`.
 
+## Query safety
+
+The query guard scans strings and backtick-quoted identifiers separately so quotes inside an identifier cannot conceal a write clause. It accepts only read-query prefixes, rejects write clauses (including `INSERT`), and fails closed on unclosed delimiters, comments outside literals/identifiers, statement separators, Unicode escape sequences, and backslash escapes inside identifiers. Literal Unicode text is supported. These restrictions are intentional: unsupported syntax should trigger query correction rather than uncertain interpretation.
+
+This is a conservative application check, **not a full Cypher parser or an authorization boundary**. Use a database-enforced read-only Neo4j account restricted to the catalogue data. Read routing alone is not write authorization. This guard does not by itself bound query work, collection sizes, or execution time.
+
 ## Run
 
 ```sh

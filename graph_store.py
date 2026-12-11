@@ -31,6 +31,8 @@ SET c.title = row.title, c.url = row.url,
     c.references = row.references,
     c.obverse_desc = row.obverse_description,
     c.reverse_desc = row.reverse_description,
+    c.obverse_lettering = row.obverse_lettering,
+    c.reverse_lettering = row.reverse_lettering,
     c.obverse_img = row.obverse_image, c.reverse_img = row.reverse_image,
     c.obverse_copyright = row.obverse_copyright,
     c.reverse_copyright = row.reverse_copyright,
@@ -179,9 +181,13 @@ def normalise_coin(row: dict[str, Any]) -> dict[str, Any]:
     tags = sorted({_text(tag) for tag in _as_list(row.get("tags")) if _text(tag)})
     obverse_description = _text(obverse.get("description"))
     reverse_description = _text(reverse.get("description"))
+    obverse_lettering = _text(obverse.get("lettering"))
+    reverse_lettering = _text(reverse.get("lettering"))
     composition = _text(row.get("composition"))
     title = _text(row.get("title")) or f"Coin #{coin_id}"
-    search_text = " ".join((title, composition, issuer_name, *tags, *reference_labels, obverse_description, reverse_description)).strip()
+    search_text = " ".join((title, composition, issuer_name, *tags, *reference_labels,
+                            obverse_description, reverse_description,
+                            obverse_lettering, reverse_lettering)).strip()
     return {
         "id": coin_id,
         "title": title,
@@ -202,6 +208,8 @@ def normalise_coin(row: dict[str, Any]) -> dict[str, Any]:
         "rulers": rulers,
         "obverse_description": obverse_description,
         "reverse_description": reverse_description,
+        "obverse_lettering": obverse_lettering,
+        "reverse_lettering": reverse_lettering,
         "obverse_image": _image_url(obverse),
         "reverse_image": _image_url(reverse),
         "obverse_copyright": _text(obverse.get("picture_copyright")),

@@ -10,6 +10,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -27,7 +28,13 @@ OPENROUTER_FREE_FALLBACKS = (
     "recursive/flint-v1.1:free",
     "liquid/lfm-3-1.7b:free",
 )
-MAX_ROWS = 50          # hard cap applied to every generated query
+MAX_ROWS = 50          # global cap on consumed rows, including UNION results
+MAX_VOCAB_ROWS = 1000   # separate cap for trusted service queries
+MAX_RESULT_BYTES = 256 * 1024
+MAX_COLLECTION_ITEMS = 1000
+MAX_RESULT_VALUES = 10_000
+MAX_VALUE_DEPTH = 16
+QUERY_TIMEOUT_SECONDS = 20.0
 MAX_CONTEXT_CHARS = 30_000
 
 # --------------------------------------------------------------------------- #
@@ -194,7 +201,11 @@ def is_read_only(cypher: str) -> bool:
 
 
 def ensure_limit(cypher: str, limit: int = MAX_ROWS) -> str:
-    """Append or clamp the final LIMIT so a query can never dump the graph."""
+    """Append/clamp a simple final LIMIT as an optimization, not a safety boundary.
+
+    This is not a Cypher parser: UNION branches and expressions can escape the
+    final textual limit. GraphRAG.read() enforces the global consumption budget.
+    """
     m = re.search(r"\bLIMIT\s+(\d+)\s*$", cypher, re.IGNORECASE)
     if m:
         if int(m.group(1)) > limit:
@@ -355,6 +366,47 @@ class OpenRouterError(RuntimeError):
                          else f"OpenRouter returned {code}")
 
 
+class QueryBudgetExceeded(RuntimeError):
+    """The read result cannot be retained safely; do not retry as bad Cypher."""
+
+
+def _check_result_value(value, budget: list[int], depth: int = 0) -> None:
+    """Bound source values before Record.data() recursively copies a record."""
+    from neo4j.graph import Path, Relationship
+
+    budget[1] -= 1
+    if depth > MAX_VALUE_DEPTH or budget[1] < 0:
+        raise QueryBudgetExceeded("Neo4j result budget exceeded; narrow the question.")
+    if isinstance(value, Relationship):
+        # Record.data() exports endpoints and type, not relationship properties.
+        exported = (value.start_node, type(value).__name__, value.end_node)
+        _check_result_value(exported, budget, depth + 1)
+    elif isinstance(value, Path):
+        if 2 * len(value.relationships) + 1 > MAX_COLLECTION_ITEMS:
+            raise QueryBudgetExceeded("Neo4j result budget exceeded; narrow the question.")
+        _check_result_value(value.start_node, budget, depth + 1)
+        for relationship, node in zip(value.relationships, value.nodes[1:]):
+            _check_result_value(type(relationship).__name__, budget, depth + 1)
+            _check_result_value(node, budget, depth + 1)
+    elif isinstance(value, Mapping):
+        if len(value) > MAX_COLLECTION_ITEMS:
+            raise QueryBudgetExceeded("Neo4j result budget exceeded; narrow the question.")
+        for key, item in value.items():
+            _check_result_value(key, budget, depth + 1)
+            _check_result_value(item, budget, depth + 1)
+    elif isinstance(value, str):
+        if len(value) > budget[0]:
+            raise QueryBudgetExceeded("Neo4j result budget exceeded; narrow the question.")
+        budget[0] -= len(value.encode('utf-8'))
+        if budget[0] < 0:
+            raise QueryBudgetExceeded("Neo4j result budget exceeded; narrow the question.")
+    elif isinstance(value, (Sequence, Set)):
+        if len(value) > MAX_COLLECTION_ITEMS:
+            raise QueryBudgetExceeded("Neo4j result budget exceeded; narrow the question.")
+        for item in value:
+            _check_result_value(item, budget, depth + 1)
+
+
 class GraphRAG:
     def __init__(self, driver, genai_client, model: str = MODEL, database: str | None = None,
                  openrouter_key: str | None = None, openrouter_model: str = OPENROUTER_MODEL):
@@ -375,20 +427,39 @@ class GraphRAG:
         self._vocab: dict[str, list[str]] | None = None
 
     # -- Neo4j ------------------------------------------------------------- #
-    def read(self, cypher: str, **params) -> list[dict]:
-        from neo4j import RoutingControl
+    def read(self, cypher: str, *, _row_limit: int = MAX_ROWS, **params) -> list[dict]:
+        from itertools import islice
 
-        records, _, _ = self.driver.execute_query(
-            cypher, parameters_=params, routing_=RoutingControl.READ, database_=self.database
-        )
-        return [r.data() for r in records]
+        from neo4j import READ_ACCESS
+
+        if type(_row_limit) is not int or not 1 <= _row_limit <= MAX_VOCAB_ROWS:
+            raise ValueError(f"Row limit must be an integer between 1 and {MAX_VOCAB_ROWS}.")
+        with self.driver.session(
+            database=self.database, default_access_mode=READ_ACCESS, fetch_size=MAX_ROWS
+        ) as session:
+            with session.begin_transaction(timeout=QUERY_TIMEOUT_SECONDS) as transaction:
+                result = transaction.run(cypher, params)
+                rows = []
+                remaining = MAX_RESULT_BYTES - 2  # JSON array brackets
+                value_budget = [remaining, MAX_RESULT_VALUES]
+                for record in islice(result, _row_limit):
+                    value_budget[0] = remaining
+                    _check_result_value(record, value_budget)
+                    row = record.data()
+                    size = len(json.dumps(row, ensure_ascii=False, default=str).encode('utf-8'))
+                    size += 2 if rows else 0  # default JSON comma + space
+                    if size > remaining:
+                        raise QueryBudgetExceeded("Neo4j result budget exceeded; narrow the question.")
+                    remaining -= size
+                    rows.append(row)
+                return rows
 
     def vocabulary(self) -> dict[str, list[str]]:
         if self._vocab is None:
             vocab = {}
             for name, q in VOCAB_QUERIES.items():
                 try:
-                    vocab[name] = [r["v"] for r in self.read(q) if r["v"]]
+                    vocab[name] = [r["v"] for r in self.read(q, _row_limit=MAX_VOCAB_ROWS) if r["v"]]
                 except Exception:  # vocabulary is a nice-to-have
                     continue
             self._vocab = vocab
@@ -583,7 +654,10 @@ class GraphRAG:
             except Exception as exc:
                 error = str(exc)
                 step(f"Failed: {error[:160]}")
-                if classify_error(error) != "other":
+                transaction_timeout = str(getattr(exc, "code", "") or "").startswith(
+                    "Neo.ClientError.Transaction.TransactionTimedOut"
+                )
+                if isinstance(exc, QueryBudgetExceeded) or transaction_timeout or classify_error(error) != "other":
                     break  # infrastructure failure (Gemini / Neo4j): don't ask the LLM to "fix" it
                 # otherwise: a bad query — retry once with the error fed back
         res.model = self.last_model or self.last_attempted_model or self.model

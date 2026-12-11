@@ -14,7 +14,15 @@ The `planner_pipeline.py`, `search_plan.py`, `gemini_service.py`, and `graph_sto
 
 The query guard scans strings and backtick-quoted identifiers separately so quotes inside an identifier cannot conceal a write clause. It accepts only read-query prefixes, rejects write clauses (including `INSERT`), and fails closed on unclosed delimiters, comments outside literals/identifiers, statement separators, Unicode escape sequences, and backslash escapes inside identifiers. Literal Unicode text is supported. These restrictions are intentional: unsupported syntax should trigger query correction rather than uncertain interpretation.
 
-This is a conservative application check, **not a full Cypher parser or an authorization boundary**. Use a database-enforced read-only Neo4j account restricted to the catalogue data. Read routing alone is not write authorization. This guard does not by itself bound query work, collection sizes, or execution time.
+This is a conservative application check, **not a full Cypher parser or an authorization boundary**. Use a database-enforced read-only Neo4j account restricted to the catalogue data. Read routing alone is not write authorization.
+
+### Retrieval budgets
+
+Generated queries are read through a streaming cursor in one explicit read transaction, rather than eagerly materializing every record. Consumption stops after **50 rows across the entire result**, including `UNION` branches. The final textual `LIMIT` remains an optimization, not the enforcement boundary. Unconsumed work is discarded when the read transaction is rolled back on context exit; there is no automatic managed-transaction retry loop.
+
+Every read requests a **20-second server-side transaction timeout** and uses a fetch size of 50. Returned data is limited to **256 KiB of UTF-8 JSON** (`json.dumps(..., ensure_ascii=False, default=str)`, including array separators). Before recursive `Record.data()` conversion, source values are checked for oversized strings/maps/collections, at most **1,000 items per collection**, **16 levels of nesting**, and **10,000 visited values per read**. Nodes, relationship endpoints, and paths are checked according to the driver's export shape. A byte/value-budget failure or transaction-timeout error stops the search without Cypher self-correction or sending partial results to the answer model. Trusted vocabulary queries have a separate 1,000-row cap per category, with the same byte/value/time budgets.
+
+These are application retention/conversion budgets, **not a hard database-memory or process-RSS limit**. Neo4j may compute an aggregation, and the driver may hydrate a record or fetched batch, before the application can inspect it. Configure database transaction-memory limits and least-privilege access as well. The server transaction timeout is not a wall-clock deadline for the whole LLM/provider pipeline or network operations.
 
 ## Run
 

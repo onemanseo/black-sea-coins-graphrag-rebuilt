@@ -18,6 +18,8 @@ CONSTRAINTS = (
     "CREATE CONSTRAINT catref_uid IF NOT EXISTS FOR (n:CatalogRef) REQUIRE n.uid IS UNIQUE",
 )
 
+# Coin edges are owned by this importer; target nodes remain shared.
+# A present ruler supplies global dynasty metadata, including explicit absence.
 UPSERT_BATCH = """
 UNWIND $coins AS row
 MERGE (c:Coin {id: row.id})
@@ -33,6 +35,9 @@ SET c.title = row.title, c.url = row.url,
     c.obverse_copyright = row.obverse_copyright,
     c.reverse_copyright = row.reverse_copyright,
     c.issuer_name = row.issuer_name
+FOREACH (old IN [(c)-[rel:ISSUED_BY|MINTED_AT|STRUCK_UNDER|HAS_MOTIF|LISTED_IN]->() | rel] |
+    DELETE old
+)
 FOREACH (i IN CASE WHEN row.issuer IS NULL THEN [] ELSE [row.issuer] END |
     MERGE (issuer:Issuer {code: i.code})
     SET issuer.name = i.name
@@ -47,6 +52,7 @@ FOREACH (r IN row.rulers |
     MERGE (ruler:Ruler {id: r.id})
     SET ruler.name = r.name, ruler.wikidata_id = r.wikidata_id
     MERGE (c)-[:STRUCK_UNDER]->(ruler)
+    FOREACH (old IN [(ruler)-[rel:BELONGS_TO_DYNASTY]->() | rel] | DELETE old)
     FOREACH (d IN CASE WHEN r.dynasty IS NULL THEN [] ELSE [r.dynasty] END |
         MERGE (dynasty:Dynasty {id: d.id})
         SET dynasty.name = d.name
@@ -230,8 +236,26 @@ def _write_batch(tx: Any, batch: list[dict[str, Any]]) -> int:
 
 
 def import_coins(driver: Any, coins: list[dict[str, Any]], database: str, batch_size: int = 50) -> int:
+    """Apply unique normalized snapshots, atomically per batch, not per catalogue.
+
+    Shared ruler dynasty assignments must agree across the complete input.
+    Only imported coin edges and explicitly present ruler metadata are replaced.
+    """
     if batch_size < 1 or batch_size > 500:
         raise ValueError("batch_size must be between 1 and 500")
+    # A ruler is shared by coins. Replacement cannot choose two incompatible
+    # dynasty snapshots; check the whole import before even writing schema.
+    ids = [coin["id"] for coin in coins]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Catalogue import contains duplicate coin ids")
+    dynasties: dict[str, str | None] = {}
+    for coin in coins:
+        for ruler in coin["rulers"]:
+            ruler_id = ruler["id"]
+            dynasty_id = ruler["dynasty"]["id"] if ruler["dynasty"] is not None else None
+            if ruler_id in dynasties and dynasties[ruler_id] != dynasty_id:
+                raise ValueError("Conflicting dynasty assignments for the same ruler")
+            dynasties[ruler_id] = dynasty_id
     ensure_constraints(driver, database)
     imported = 0
     with driver.session(database=database or None) as session:

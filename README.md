@@ -47,4 +47,6 @@ python -m py_compile app.py graphrag.py planner_pipeline.py
 python -m unittest -v
 ```
 
-Tests run without live Neo4j or Gemini access. A full live search requires configured credentials and a reachable Aura database. Coin images and data originate from Numista; verify usage rights before public deployment.
+Default test discovery runs without live Neo4j or Gemini access; the six optional integration tests are skipped unless `NEO4J_TEST_URI=bolt://127.0.0.1:17687` is set. Only use that fixed endpoint for a disposable QA database: the integration suite writes and removes uniquely tagged fixtures. The `neo4j-integration` CI job starts Neo4j 5.26.0 and runs the live suite with drivers 5.20.0 and 6.4.1. It checks real UNION behavior, transaction timeout, rejected-output cleanup, Unicode payloads, and graph exports. The ordinary suite additionally checks partial cursor failures and 200 deterministic nested-data boundary cases.
+
+A full application search still requires configured credentials and a reachable Aura database. Coin images and data originate from Numista; verify usage rights before public deployment.

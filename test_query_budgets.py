@@ -1,12 +1,13 @@
 """Offline resource-budget tests for the active Neo4j read path."""
 import json
+import random
 import unittest
 from unittest.mock import Mock, patch
 
 from neo4j import Record
 from neo4j.graph import Graph, Node, Path
 
-from graphrag import GraphRAG, MAX_ROWS
+from graphrag import GraphRAG, MAX_ROWS, QueryBudgetExceeded
 
 
 class StreamingResult:
@@ -82,6 +83,63 @@ class CountingRecord(Record):
 
 
 class QueryBudgetTests(unittest.TestCase):
+    def test_seeded_nested_values_match_exact_json_byte_boundaries(self):
+        rng = random.Random(20261211)
+        scalars = [None, True, False, -17, 0, 3.5, 'Ольвия', '🪙', '"\\\n']
+        def nested(depth):
+            if depth == 0 or rng.randrange(3) == 0:
+                return rng.choice(scalars)
+            if rng.randrange(2):
+                return [nested(depth - 1) for _ in range(rng.randrange(4))]
+            return {f'key_{index}': nested(depth - 1) for index in range(rng.randrange(4))}
+        for case in range(200):
+            rows = [{'data': nested(4)} for _ in range(rng.randrange(1, 5))]
+            size = len(json.dumps(rows, ensure_ascii=False, default=str).encode('utf-8'))
+            with self.subTest(case=case, size=size):
+                with patch('graphrag.MAX_RESULT_BYTES', size):
+                    self.assertEqual(GraphRAG(StreamingDriver(rows), None).read('RETURN data'), rows)
+                with patch('graphrag.MAX_RESULT_BYTES', size - 1):
+                    with self.assertRaises(QueryBudgetExceeded):
+                        GraphRAG(StreamingDriver(rows), None).read('RETURN data')
+
+    def test_timeout_during_iteration_discards_partial_rows_without_retry(self):
+        class TimedOut(RuntimeError):
+            code = 'Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration'
+        class PartiallyFailedResult(StreamingResult):
+            def __next__(self):
+                if self.records_read:
+                    raise TimedOut('Transaction terminated during pull')
+                return super().__next__()
+        driver = StreamingDriver([])
+        driver.result = PartiallyFailedResult([{'n': 1}])
+        engine = GraphRAG(driver, None)
+        engine._vocab = {}
+        engine.text_to_cypher = Mock(return_value='RETURN 1 AS n')
+        engine.grounded_answer = Mock()
+        result = engine.ask('test', max_attempts=2)
+        self.assertIn('terminated during pull', result.error or '')
+        self.assertEqual(result.attempts, 1)
+        self.assertEqual(result.rows, [])
+        self.assertEqual(driver.result.records_read, 1)
+        engine.text_to_cypher.assert_called_once()
+        engine.grounded_answer.assert_not_called()
+        self.assertTrue(driver.transaction_closed)
+        self.assertTrue(driver.session_closed)
+
+    def test_unexported_relationship_properties_do_not_spend_output_budget(self):
+        graph = Graph()
+        start = Node(graph, 'n1', 1, ['Coin'], {'id': 1})
+        end = Node(graph, 'n2', 2, ['Issuer'], {'name': 'Olbia'})
+        relationship = graph.relationship_type('ISSUED_BY')(
+            graph, 'r1', 1, {'unexported': 'x' * (256 * 1024 + 1)}
+        )
+        relationship._start_node = start
+        relationship._end_node = end
+        record = Record({'relationship': relationship})
+        rows = GraphRAG(StreamingDriver([record]), None).read('RETURN relationship')
+        self.assertEqual(rows, [record.data()])
+        self.assertNotIn('unexported', json.dumps(rows))
+
     def test_server_timeout_code_does_not_trigger_cypher_self_correction(self):
         class TimedOut(RuntimeError):
             code = 'Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration'

@@ -266,10 +266,15 @@ _SKIP_MODEL_WORDS = ("image", "tts", "audio", "live", "embedding", "vision", "th
 def classify_error(message: str) -> str:
     """Map an exception message to who failed, so the UI can say the right thing.
 
-    Returns one of: gemini_busy, gemini_quota, gemini_model, gemini_key, neo4j, openrouter, timeout, other.
+    Returns one of: gemini_busy, gemini_quota, gemini_model, gemini_key,
+    gemini_response, gemini_blocked, neo4j, openrouter, timeout, other.
     """
     m = message or ""
     low = m.lower()
+    if m == "Gemini returned a blocked response":
+        return "gemini_blocked"
+    if m.startswith("Gemini returned "):
+        return "gemini_response"
     if "OpenRouter HTTP" in m or "OpenRouter returned" in m:
         return "openrouter"
     if "401" in m and ("UNAUTHENTICATED" in m or "API key not valid" in m):
@@ -355,6 +360,15 @@ class GraphRAGResult:
     model: str = ""
     provider: str = ""
     fallback_reason: str = ""
+
+
+class GeminiResponseError(RuntimeError):
+    """Unusable Gemini output with a safe code and explicit recovery policy."""
+
+    def __init__(self, code: str, retryable: bool = True):
+        self.code = code
+        self.retryable = retryable
+        super().__init__(f"Gemini returned {code}")
 
 
 class OpenRouterError(RuntimeError):
@@ -479,6 +493,32 @@ class GraphRAG:
             contents=prompt,
             config=types.GenerateContentConfig(system_instruction=system, temperature=0),
         )
+        feedback = getattr(resp, "prompt_feedback", None)
+        block_reason = getattr(feedback, "block_reason", None)
+        block_reason = getattr(block_reason, "value", block_reason)
+        if block_reason not in (None, "", "BLOCKED_REASON_UNSPECIFIED"):
+            raise GeminiResponseError("a blocked response", retryable=False)
+        candidates = getattr(resp, "candidates", None)
+        candidate = candidates[0] if candidates else None
+        for source in (feedback, candidate):
+            ratings = getattr(source, "safety_ratings", None) or ()
+            if any(getattr(rating, "blocked", None) is True for rating in ratings):
+                raise GeminiResponseError("a blocked response", retryable=False)
+        if candidate is not None:
+            reason = getattr(candidate, "finish_reason", None)
+            reason = getattr(reason, "value", reason)
+            if reason in (
+                "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+                "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION", "MODEL_ARMOR",
+            ):
+                raise GeminiResponseError("a blocked response", retryable=False)
+            if reason == "MAX_TOKENS":
+                raise GeminiResponseError("a truncated response")
+            if reason in (None, "", "FINISH_REASON_UNSPECIFIED"):
+                raise GeminiResponseError("an incomplete response")
+            if reason != "STOP":
+                # Unknown completion flags may represent future policy blocks.
+                raise GeminiResponseError("an unsupported completion", retryable=False)
         return resp.text or ""
 
     RETRY_DELAYS = (2, 5)  # seconds between retries on a busy model
@@ -488,7 +528,10 @@ class GraphRAG:
         delays = () if self.openrouter_key else self.RETRY_DELAYS
         for delay in (*delays, None):
             try:
-                return self._call(prompt, system)
+                text = self._call(prompt, system)
+                if not isinstance(text, str) or not text.strip():
+                    raise GeminiResponseError("no usable text")
+                return text
             except Exception as exc:
                 if classify_error(str(exc)) not in ("gemini_busy", "gemini_quota") or delay is None:
                     raise
@@ -569,11 +612,14 @@ class GraphRAG:
 
     def _generate(self, prompt: str, system: str | None = None) -> str:
         if self.client is not None:
+            self.last_attempted_provider, self.last_attempted_model = "Gemini", self.model
             try:
                 text = self._call_with_retry(prompt, system)
             except Exception as exc:
+                if isinstance(exc, GeminiResponseError) and not exc.retryable:
+                    raise  # Never route around an explicit provider block.
                 kind = classify_error(str(exc))
-                if kind in ("gemini_model", "gemini_busy") and not self.openrouter_key:
+                if kind in ("gemini_model", "gemini_busy", "gemini_response") and not self.openrouter_key:
                     try:
                         names = [
                             m.name for m in self.client.models.list()
@@ -582,13 +628,17 @@ class GraphRAG:
                         fallback = pick_fallback_model(names, exclude=(self.model,))
                         if fallback:
                             self.model = fallback
+                            self.last_fallback_reason = kind
+                            self.last_attempted_provider, self.last_attempted_model = "Gemini", self.model
                             text = self._call_with_retry(prompt, system)
                             self.last_provider, self.last_model = "Gemini", self.model
                             return text
+                    except GeminiResponseError:
+                        raise  # Preserve the actual completion failure of the alternate model.
                     except Exception:
                         pass
                 if not self.openrouter_key or kind not in (
-                    "gemini_model", "gemini_busy", "gemini_quota", "gemini_key", "timeout"
+                    "gemini_model", "gemini_busy", "gemini_quota", "gemini_key", "gemini_response", "timeout"
                 ):
                     raise
                 self.last_fallback_reason = kind

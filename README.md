@@ -50,6 +50,10 @@ The active importer stores `obverse.lettering` / `reverse.lettering` as `Coin.ob
 
 Rows for the same coin retain all distinct sibling context values in first-seen order. Overlapping lists are deduplicated without mutating raw rows; scalar context remains scalar until multiple values or a list are encountered. Structured metadata remains structured, and booleans, integers, and floats are not conflated. The first coin projection and coin order are unchanged; raw rows, not merged card columns, supply the grounded answer. See [context aggregation QA](QA_COIN_CONTEXT.md) for reproduction and boundaries.
 
+## Vocabulary-cache recovery
+
+Optional vocabulary failures do not abort a search. A failed/partial load is used only for that request and is not published to the shared cache; a later search retries all vocabulary categories. A fully successful bounded load is reused, including valid empty categories. Cypher correction does not repeat a failed metadata load inside the same search. This is failure recovery, not periodic refresh: successful snapshots retain the existing cache lifetime and per-query row/result caps. See [vocabulary-cache QA](QA_VOCABULARY_CACHE.md) for concurrency, UI, and live recovery checks.
+
 ## Run
 
 ```sh
@@ -73,7 +77,7 @@ python -m py_compile app.py graphrag.py planner_pipeline.py
 python -m unittest -v
 ```
 
-Default test discovery runs without live Neo4j or Gemini access; the 30 optional integration tests (7 retrieval, 11 re-import, 8 lettering, and 4 context aggregation tests) are skipped unless `NEO4J_TEST_URI=bolt://127.0.0.1:17687` is set. Only use that fixed endpoint for a disposable QA database: the integration suite writes and removes uniquely tagged fixtures. The `neo4j-integration` CI job starts Neo4j 5.26.0 and runs the live suite with drivers 5.20.0 and 6.4.1. It checks real UNION behavior, transaction timeout, rejected-output cleanup, Unicode payloads, and graph exports. The ordinary suite additionally checks partial cursor failures and 200 deterministic nested-data boundary cases.
+Default test discovery runs without live Neo4j or Gemini access; the 33 optional integration tests (7 retrieval, 11 re-import, 8 lettering, 4 context aggregation, and 3 vocabulary-cache tests) are skipped unless `NEO4J_TEST_URI=bolt://127.0.0.1:17687` is set. Only use that fixed endpoint for a disposable QA database: the integration suite writes and removes uniquely tagged fixtures. The `neo4j-integration` CI job starts Neo4j 5.26.0 and runs the live suite with drivers 5.20.0 and 6.4.1. It checks real UNION behavior, transaction timeout, rejected-output cleanup, Unicode payloads, and graph exports. The ordinary suite additionally checks partial cursor failures and 200 deterministic nested-data boundary cases.
 
 Gemini output is validated before it is treated as successful: empty/whitespace-only text and incomplete completions can use the configured OpenRouter fallback, or one eligible alternate Gemini model when OpenRouter is absent. Explicit provider blocks are not bypassed by switching models, and unknown completion flags fail closed. If no usable answer is obtained after retrieval, the UI retains the Neo4j facts and reports a summary error rather than success. `test_gemini_response.py` exercises SDK response objects, a real SDK against a local HTTP fixture server, and actual Streamlit form rendering; it makes no live inference calls. See [Gemini response QA](QA_GEMINI_RESPONSE.md) for evidence and limits.
 

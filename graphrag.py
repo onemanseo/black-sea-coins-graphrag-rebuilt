@@ -68,8 +68,11 @@ Rules:
 1. Output ONE read-only Cypher query and nothing else (no prose, no markdown).
    Never use CREATE, INSERT, MERGE, SET, DELETE, REMOVE, DROP, LOAD CSV or CALL procedures.
    Do not include comments or multiple statements. Use literal Unicode text, not Unicode escape sequences.
-2. All stored text is ENGLISH. The question may be in any language: translate its terms to English
-   and use the exact vocabulary values listed below when they apply.
+2. Descriptions and entity names are stored in ENGLISH. Translate question terms to English
+   when matching those fields and use the exact vocabulary values listed below.
+   Lettering is stored in its original script: do not translate inscriptions or change
+   their Unicode spelling. Match c.obverse_lettering / c.reverse_lettering directly;
+   use case-insensitive CONTAINS when appropriate.
 3. Years BC are NEGATIVE integers (300 BC = -300). A coin dates to year Y when
    c.min_year <= Y <= c.max_year.
 4. For free-text matching of descriptions use case-insensitive CONTAINS on
@@ -78,7 +81,8 @@ Rules:
 5. Compare composition case-insensitively: toLower(c.composition) IN [...].
 6. Whenever coins are returned, return them as the map projection
    `c {{.id, .title, .url, .min_year, .max_year, .weight, .size, .composition,
-   .obverse_desc, .reverse_desc, .obverse_img, .reverse_img}} AS coin`
+   .obverse_desc, .reverse_desc, .obverse_lettering, .reverse_lettering,
+   .obverse_img, .reverse_img}} AS coin`
    plus useful context columns, e.g. collect(DISTINCT r.name) AS rulers,
    collect(DISTINCT cr.uid) AS catalogue_refs, iss.name AS issuer.
    Use OPTIONAL MATCH for context that may be missing.
@@ -94,7 +98,8 @@ WHERE iss.code STARTS WITH 'olbia'
   AND toLower(c.composition) IN ['gold', 'silver'] AND c.weight > 2
 OPTIONAL MATCH (c)-[:LISTED_IN]->(cr:CatalogRef)
 RETURN c {.id, .title, .url, .min_year, .max_year, .weight, .size, .composition,
-          .obverse_desc, .reverse_desc, .obverse_img, .reverse_img} AS coin,
+          .obverse_desc, .reverse_desc, .obverse_lettering, .reverse_lettering,
+          .obverse_img, .reverse_img} AS coin,
        iss.name AS issuer, collect(DISTINCT cr.uid) AS catalogue_refs
 ORDER BY c.weight DESC LIMIT 50""",
     ),
@@ -104,7 +109,8 @@ ORDER BY c.weight DESC LIMIT 50""",
 MATCH (c)-[:HAS_MOTIF]->(:Tag {name: 'Deer or cervid'})
 OPTIONAL MATCH (c)-[:LISTED_IN]->(cr:CatalogRef)
 RETURN c {.id, .title, .url, .min_year, .max_year, .weight, .size, .composition,
-          .obverse_desc, .reverse_desc, .obverse_img, .reverse_img} AS coin,
+          .obverse_desc, .reverse_desc, .obverse_lettering, .reverse_lettering,
+          .obverse_img, .reverse_img} AS coin,
        collect(DISTINCT r.name) AS rulers, collect(DISTINCT cr.uid) AS catalogue_refs
 LIMIT 50""",
     ),
@@ -114,7 +120,8 @@ LIMIT 50""",
 WHERE a.catalogue STARTS WITH 'Anokhin' AND a.number = '222'
 OPTIONAL MATCH (c)-[:LISTED_IN]->(other:CatalogRef) WHERE other <> a
 RETURN c {.id, .title, .url, .min_year, .max_year, .weight, .size, .composition,
-          .obverse_desc, .reverse_desc, .obverse_img, .reverse_img} AS coin,
+          .obverse_desc, .reverse_desc, .obverse_lettering, .reverse_lettering,
+          .obverse_img, .reverse_img} AS coin,
        a.uid AS matched_ref, collect(DISTINCT other.uid) AS concordance
 LIMIT 50""",
     ),

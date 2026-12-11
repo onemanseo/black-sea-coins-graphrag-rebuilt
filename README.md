@@ -42,6 +42,10 @@ Request-isolation QA uses deterministic events/barriers rather than scheduling s
 
 The importer replaces the five outgoing schema relationship types for each supplied coin ID, including clearing links when optional lists become empty. Shared nodes, other coins, incoming links, and unrelated relationship types remain; orphan nodes are not pruned. Managed edges are recreated, so their internal relationship IDs/custom properties are not retained. A present ruler's dynasty is shared global metadata: changing or clearing it updates that ruler, while rulers absent from the snapshot remain untouched. Conflicting dynasty assignments across the input and duplicate coin IDs are rejected before writes. Replacement is atomic per batch, not across the whole catalogue. No import is automatically run by merging this code. See [re-import QA](QA_REIMPORT.md) for precise ownership, rollback behavior, and live evidence.
 
+## Lettering fields
+
+The active importer stores `obverse.lettering` / `reverse.lettering` as `Coin.obverse_lettering` / `Coin.reverse_lettering` and includes them in `search_text`. Inscriptions remain in their original script, independently of side descriptions; internal line breaks and Unicode spelling are preserved while outer whitespace follows the existing text-normalization convention. Missing/null text becomes an empty string, so a later full re-import clears old values. The default coin projection includes both properties for grounded answers, and the generation instructions do not translate inscriptions into English. Existing database records require a separately authorized re-import after the fix is merged. See [lettering QA](QA_LETTERING.md) for reproduction and limits.
+
 ## Run
 
 ```sh
@@ -65,7 +69,7 @@ python -m py_compile app.py graphrag.py planner_pipeline.py
 python -m unittest -v
 ```
 
-Default test discovery runs without live Neo4j or Gemini access; the 18 optional integration tests (7 retrieval and 11 importer tests) are skipped unless `NEO4J_TEST_URI=bolt://127.0.0.1:17687` is set. Only use that fixed endpoint for a disposable QA database: the integration suite writes and removes uniquely tagged fixtures. The `neo4j-integration` CI job starts Neo4j 5.26.0 and runs the live suite with drivers 5.20.0 and 6.4.1. It checks real UNION behavior, transaction timeout, rejected-output cleanup, Unicode payloads, and graph exports. The ordinary suite additionally checks partial cursor failures and 200 deterministic nested-data boundary cases.
+Default test discovery runs without live Neo4j or Gemini access; the 26 optional integration tests (7 retrieval, 11 re-import, and 8 lettering tests) are skipped unless `NEO4J_TEST_URI=bolt://127.0.0.1:17687` is set. Only use that fixed endpoint for a disposable QA database: the integration suite writes and removes uniquely tagged fixtures. The `neo4j-integration` CI job starts Neo4j 5.26.0 and runs the live suite with drivers 5.20.0 and 6.4.1. It checks real UNION behavior, transaction timeout, rejected-output cleanup, Unicode payloads, and graph exports. The ordinary suite additionally checks partial cursor failures and 200 deterministic nested-data boundary cases.
 
 Gemini output is validated before it is treated as successful: empty/whitespace-only text and incomplete completions can use the configured OpenRouter fallback, or one eligible alternate Gemini model when OpenRouter is absent. Explicit provider blocks are not bypassed by switching models, and unknown completion flags fail closed. If no usable answer is obtained after retrieval, the UI retains the Neo4j facts and reports a summary error rather than success. `test_gemini_response.py` exercises SDK response objects, a real SDK against a local HTTP fixture server, and actual Streamlit form rendering; it makes no live inference calls. See [Gemini response QA](QA_GEMINI_RESPONSE.md) for evidence and limits.
 

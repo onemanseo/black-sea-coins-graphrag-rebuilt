@@ -7,6 +7,7 @@ Secrets:       .streamlit/secrets.toml (see secrets.toml.example) or env vars.
 from __future__ import annotations
 
 import os
+from contextlib import suppress
 
 import streamlit as st
 
@@ -77,6 +78,8 @@ T = {
     "coins": "Coins found",
     "none": "The graph returned no records for this query.",
     "error": "Could not answer",
+    "engine_init_failed": "Graph search could not be initialized. Check the Neo4j and "
+                          "model settings, then rerun the page to retry.",
     "config_missing": "Set Neo4j credentials and GEMINI_API_KEY or OPENROUTER_API_KEY in Streamlit secrets.",
     "errors": {
         "neo4j": "The Neo4j database is unreachable. The free AuraDB instance pauses after "
@@ -140,31 +143,54 @@ def get_engine() -> GraphRAG | None:
         from google.genai import types
     from neo4j import GraphDatabase
 
-    # Fail fast instead of hanging: bounded connection and retry times.
-    driver = GraphDatabase.driver(
-        uri,
-        auth=(user, pwd),
-        connection_timeout=15,
-        connection_acquisition_timeout=30,
-        max_transaction_retry_time=15,
-    )
-    return GraphRAG(
-        driver,
-        genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60_000)) if key else None,
-        model=secret("GEMINI_MODEL", MODEL),
-        database=secret("NEO4J_DATABASE"),
-        openrouter_key=openrouter_key,
-        openrouter_model=secret("OPENROUTER_MODEL", OPENROUTER_MODEL) or OPENROUTER_MODEL,
-    )
+    driver = client = None
+    try:
+        # Fail fast instead of hanging: bounded connection and retry times.
+        driver = GraphDatabase.driver(
+            uri,
+            auth=(user, pwd),
+            connection_timeout=15,
+            connection_acquisition_timeout=30,
+            max_transaction_retry_time=15,
+        )
+        if key:
+            client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60_000))
+        return GraphRAG(
+            driver,
+            client,
+            model=secret("GEMINI_MODEL", MODEL),
+            database=secret("NEO4J_DATABASE"),
+            openrouter_key=openrouter_key,
+            openrouter_model=secret("OPENROUTER_MODEL", OPENROUTER_MODEL) or OPENROUTER_MODEL,
+        )
+    except Exception:
+        # A failed factory is not cached; release any resources it created.
+        # Older SDK clients may lack a public close method: cleanup is best effort.
+        for resource in (client, driver):
+            with suppress(Exception):  # Preserve the original error; still try both resources.
+                close = getattr(resource, "close", None)
+                if callable(close):
+                    close()
+        raise
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def graph_stats() -> dict[str, int] | None:
-    engine = get_engine()
     try:
+        engine = get_engine()
         return engine.stats() if engine else None
     except Exception:
         return None
+
+
+# Initialize once per page run, before either sidebar statistics or search.
+# Let the cache see exceptions (not a cached None), but never expose their text.
+engine_init_failed = False
+try:
+    engine = get_engine()
+except Exception:
+    engine = None
+    engine_init_failed = True
 
 
 # --------------------------------------------------------------------------- #
@@ -198,7 +224,7 @@ with st.sidebar:
                  caption="Neo4j: Severan dynasty → rulers → coins → motifs "
                          "(hover → ⛶ to enlarge)")
 
-    stats = graph_stats()
+    stats = graph_stats() if engine is not None else None
     if stats:
         st.markdown("### 📊 Graph")
         cols = st.columns(2)
@@ -211,8 +237,9 @@ with st.sidebar:
 st.title(f"🪙 {t['title']}")
 st.markdown(t["subtitle"])
 
-engine = get_engine()
-if engine is None:
+if engine_init_failed:
+    st.error(t["engine_init_failed"])
+elif engine is None:
     st.warning(t["config_missing"])
 elif not secret("GEMINI_API_KEY"):
     st.info("Gemini not used (no usable API key configured). OpenRouter free model is ready.")

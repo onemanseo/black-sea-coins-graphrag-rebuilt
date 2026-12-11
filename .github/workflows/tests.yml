@@ -43,6 +43,6 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt "neo4j==${{ matrix.neo4j_driver }}"
-      - run: python -m unittest -v test_query_budgets_integration
+      - run: python -m unittest -v test_query_budgets_integration test_reimport_integration
         env:
           NEO4J_TEST_URI: bolt://127.0.0.1:17687

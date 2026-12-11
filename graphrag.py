@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence, Set
+from copy import copy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -622,7 +623,23 @@ class GraphRAG:
         max_attempts: int = 2,
         on_step: Callable[[str], None] | None = None,
     ) -> GraphRAGResult:
-        """Run the pipeline. ``on_step`` receives a short progress line per stage."""
+        """Run with request-local callbacks, diagnostics, and fallback selection.
+
+        The cached engine coordinates shared clients and vocabulary only. A
+        shallow worker snapshot keeps per-call assignments off that shared
+        engine; result diagnostics belong to the returned GraphRAGResult.
+        """
+        worker = copy(self)
+        worker.vocabulary = self.vocabulary  # populate/reuse the coordinator cache
+        return worker._ask(question, max_attempts=max_attempts, on_step=on_step)
+
+    def _ask(
+        self,
+        question: str,
+        max_attempts: int = 2,
+        on_step: Callable[[str], None] | None = None,
+    ) -> GraphRAGResult:
+        """Execute on a private worker, never directly on the cached engine."""
         started = time.monotonic()
 
         def step(msg: str) -> None:
@@ -635,7 +652,7 @@ class GraphRAG:
         self.last_attempted_provider = self.last_attempted_model = ""
         self.last_fallback_reason = ""
         if self._vocab is None:
-            self.vocabulary()
+            self._vocab = self.vocabulary()
             step(f"Loaded live vocabulary from Neo4j ({sum(map(len, self._vocab.values()))} values)")
         error = ""
         for attempt in range(1, max_attempts + 1):

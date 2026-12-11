@@ -24,6 +24,14 @@ Every read requests a **20-second server-side transaction timeout** and uses a f
 
 These are application retention/conversion budgets, **not a hard database-memory or process-RSS limit**. Neo4j may compute an aggregation, and the driver may hydrate a record or fetched batch, before the application can inspect it. Configure database transaction-memory limits and least-privilege access as well. The server transaction timeout is not a wall-clock deadline for the whole LLM/provider pipeline or network operations.
 
+## Concurrent searches
+
+The Streamlit-cached `GraphRAG` is a coordinator, not a mutable request session. Every public `ask()` call creates a lightweight private worker. Progress callbacks, provider/model diagnostics, fallback reasons, and Gemini fallback-model selection are assigned only on that worker. The completed or failed request does not leave its UI callback on the coordinator; read diagnostics from the returned `GraphRAGResult`, not the cached engine's `last_*` fields.
+
+Workers reuse the database driver, the LLM client transport, and the coordinator's vocabulary loader/cache. The pipeline treats cached vocabulary as read-only; it is not rebuilt for each completed request. Do not mutate engine configuration or call internal generation helpers concurrently with `ask()`. No global pipeline lock serializes independent searches: overlapping calls and nested calls have separate workers.
+
+Request-isolation QA uses deterministic events/barriers rather than scheduling sleeps, covers provider and database failures, nested calls, callback cleanup, and model fallback, and runs 50 batches of 12 overlapping requests. The live integration suite also overlaps eight full `ask()` calls through one real Neo4j driver with a two-connection pool; LLM responses remain deterministic local fakes, not paid API calls.
+
 ## Run
 
 ```sh
@@ -47,6 +55,6 @@ python -m py_compile app.py graphrag.py planner_pipeline.py
 python -m unittest -v
 ```
 
-Default test discovery runs without live Neo4j or Gemini access; the six optional integration tests are skipped unless `NEO4J_TEST_URI=bolt://127.0.0.1:17687` is set. Only use that fixed endpoint for a disposable QA database: the integration suite writes and removes uniquely tagged fixtures. The `neo4j-integration` CI job starts Neo4j 5.26.0 and runs the live suite with drivers 5.20.0 and 6.4.1. It checks real UNION behavior, transaction timeout, rejected-output cleanup, Unicode payloads, and graph exports. The ordinary suite additionally checks partial cursor failures and 200 deterministic nested-data boundary cases.
+Default test discovery runs without live Neo4j or Gemini access; the seven optional integration tests are skipped unless `NEO4J_TEST_URI=bolt://127.0.0.1:17687` is set. Only use that fixed endpoint for a disposable QA database: the integration suite writes and removes uniquely tagged fixtures. The `neo4j-integration` CI job starts Neo4j 5.26.0 and runs the live suite with drivers 5.20.0 and 6.4.1. It checks real UNION behavior, transaction timeout, rejected-output cleanup, Unicode payloads, and graph exports. The ordinary suite additionally checks partial cursor failures and 200 deterministic nested-data boundary cases.
 
 A full application search still requires configured credentials and a reachable Aura database. Coin images and data originate from Numista; verify usage rights before public deployment.

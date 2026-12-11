@@ -253,17 +253,45 @@ def _is_coin(value: Any) -> bool:
     return isinstance(value, dict) and "id" in value and "title" in value
 
 
+def _context_key(value: Any) -> Any:
+    """Type-aware structural identity without stringifying displayed values."""
+    if isinstance(value, dict):
+        return (type(value), frozenset((_context_key(k), _context_key(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return (type(value), tuple(_context_key(item) for item in value))
+    if isinstance(value, bytearray):
+        return (type(value), bytes(value))
+    if isinstance(value, float) and value != value:
+        return (type(value), "NaN")
+    return (type(value), value)
+
+
 def collect_coins(rows: list[dict]) -> list[dict]:
-    """Find coin maps in arbitrary result rows and attach sibling context columns."""
+    """Attach ordered unique sibling context; keep the first coin projection."""
     coins: dict[Any, dict] = {}
+    context_values: dict[Any, dict[str, dict]] = {}
+    list_fields: set[tuple[Any, str]] = set()
     for row in rows:
         for key, value in row.items():
             if not _is_coin(value):
                 continue
-            card = coins.setdefault(value["id"], {**value, "context": {}})
+            identifier = value["id"]
+            card = coins.setdefault(identifier, {**value, "context": {}})
+            fields = context_values.setdefault(identifier, {})
             for k, v in row.items():
                 if k != key and not _is_coin(v) and v not in (None, [], ""):
-                    card["context"][k] = v
+                    values = fields.setdefault(k, {})
+                    if isinstance(v, list):
+                        list_fields.add((identifier, k))
+                        incoming = v
+                    else:
+                        incoming = [v]
+                    for item in incoming:
+                        values.setdefault(_context_key(item), item)
+                    if len(values) > 1 or (identifier, k) in list_fields:
+                        card["context"][k] = list(values.values())
+                    else:
+                        card["context"][k] = next(iter(values.values()))
     return list(coins.values())
 
 

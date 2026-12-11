@@ -524,7 +524,12 @@ class GraphRAG:
         )
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
-                payload = json.load(response)
+                try:
+                    payload = json.load(response)
+                except (ValueError, RecursionError):
+                    # JSON syntax/Unicode errors and interpreter parser limits.
+                    # Keep decoding failures retryable without exposing the body.
+                    raise OpenRouterError("an invalid JSON response", retryable=True) from None
         except urllib.error.HTTPError as exc:
             # A 404 can mean this *model* is unavailable to this key or provider.
             # Keep account-level auth errors terminal; try the next free model.

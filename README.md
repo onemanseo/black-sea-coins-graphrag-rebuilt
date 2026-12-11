@@ -10,6 +10,12 @@ Search uses Gemini to translate a natural-language question into Cypher using th
 
 The `planner_pipeline.py`, `search_plan.py`, `gemini_service.py`, and `graph_store.py` files retain the rebuilt project's earlier parameterized search implementation for reference and existing tests; the public `app.py` uses `graphrag.py`.
 
+## Provider response failures
+
+On an HTTP-success OpenRouter response, JSON syntax/Unicode decoding errors and interpreter JSON-parser limit failures are converted to a retryable `OpenRouterError` with a static message. The normal finite free-model rotation then applies to both Cypher generation and grounded answers. If every model fails during Cypher generation, the search stops without asking the LLM to correct Cypher; if answer generation exhausts its models, retrieved facts remain available through `rows`/`coins` with `answer_error` set.
+
+The decoding guard is scoped to `json.load()` only: HTTP 400/401/403 remain terminal, and unrelated configuration errors are not mislabeled as malformed JSON. Malformed response bodies, question text, and credentials are not included in the normalized error or progress message. This does not add a response-size cap or a whole-pipeline deadline.
+
 ## Query safety
 
 The query guard scans strings and backtick-quoted identifiers separately so quotes inside an identifier cannot conceal a write clause. It accepts only read-query prefixes, rejects write clauses (including `INSERT`), and fails closed on unclosed delimiters, comments outside literals/identifiers, statement separators, Unicode escape sequences, and backslash escapes inside identifiers. Literal Unicode text is supported. These restrictions are intentional: unsupported syntax should trigger query correction rather than uncertain interpretation.

@@ -505,15 +505,19 @@ class GraphRAG:
                 return rows
 
     def vocabulary(self) -> dict[str, list[str]]:
-        if self._vocab is None:
-            vocab = {}
-            for name, q in VOCAB_QUERIES.items():
-                try:
-                    vocab[name] = [r["v"] for r in self.read(q, _row_limit=MAX_VOCAB_ROWS) if r["v"]]
-                except Exception:  # vocabulary is a nice-to-have
-                    continue
+        if self._vocab is not None:
+            return self._vocab
+        vocab = {}
+        for name, q in VOCAB_QUERIES.items():
+            try:
+                vocab[name] = [r["v"] for r in self.read(q, _row_limit=MAX_VOCAB_ROWS) if r["v"]]
+            except Exception:  # vocabulary is a nice-to-have
+                continue
+        # A failed category must remain retryable on the next search. Never
+        # publish a partial snapshot over another request's healthy cache.
+        if len(vocab) == len(VOCAB_QUERIES):
             self._vocab = vocab
-        return self._vocab
+        return vocab
 
     def stats(self) -> dict[str, int]:
         rows = self.read("MATCH (n) RETURN labels(n)[0] AS label, count(*) AS n")
@@ -691,7 +695,10 @@ class GraphRAG:
         return self._openrouter_generate(prompt, system)
 
     def text_to_cypher(self, question: str, previous: str = "", error: str = "") -> str:
-        prompt = build_cypher_prompt(question, self.vocabulary())
+        # A request keeps its one optional snapshot, even when incomplete;
+        # coordinator retries belong to a later request, not Cypher correction.
+        vocabulary = self._vocab if self._vocab is not None else self.vocabulary()
+        prompt = build_cypher_prompt(question, vocabulary)
         if error:
             prompt += (
                 f"\n-- Your previous attempt failed.\n-- Query:\n{previous}\n"

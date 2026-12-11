@@ -87,6 +87,10 @@ T = {
                         "Please try again in a minute.",
         "gemini_model": "The configured Gemini model is not available for this API key. "
                         "Set GEMINI_MODEL in the app secrets.",
+        "gemini_response": "Gemini returned empty, incomplete or unsupported output. "
+                           "The response could not be used; please try again or check the model configuration.",
+        "gemini_blocked": "Gemini blocked this response. Rephrase the request; "
+                          "the app does not switch providers to bypass this block.",
         "gemini_key": "Gemini is unavailable (invalid or inaccessible key). Check GEMINI_API_KEY and OPENROUTER_API_KEY in app secrets.",
         "timeout": "A request timed out (model provider or Neo4j). Please try again.",
         "openrouter": "OpenRouter could not answer. Check the error code below; the app tries other free models for temporary failures.",
